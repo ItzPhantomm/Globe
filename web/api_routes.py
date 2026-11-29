@@ -2115,16 +2115,30 @@ def register_routes(
 
     async def guild_clone(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
+        b = _active_bot(request)
         data = await _body(request)
         src_id = int(str(data.get("source_id", "0") or "0"))
         dst_id = int(str(data.get("target_id", "0") or "0"))
-        src = bot.get_guild(src_id)
-        dst = bot.get_guild(dst_id)
+        clone_meta = bool(data.get("clone_meta", True))
+        clone_emojis = bool(data.get("clone_emojis", True))
+        src = b.get_guild(src_id)
+        dst = b.get_guild(dst_id)
         if not src or not dst or src.id == dst.id:
             return _json({"error": "Provide distinct valid Source and Target Guild IDs"}, status=400)
 
+        def _map_overwrites(overwrites: dict[Any, discord.PermissionOverwrite], role_map: dict[int, discord.Role]) -> dict[Any, discord.PermissionOverwrite]:
+            mapped: dict[Any, discord.PermissionOverwrite] = {}
+            for target, ow in (overwrites or {}).items():
+                if isinstance(target, discord.Role):
+                    if target.is_default():
+                        mapped[dst.default_role] = ow
+                    elif target.id in role_map:
+                        mapped[role_map[target.id]] = ow
+            return mapped
+
         async def _clone_job() -> None:
             try:
+                await broadcast({"type": "job", "data": {"job": "clone", "done": False, "stage": "Clearing target channels & roles..."}})
                 for ch in list(dst.channels):
                     try:
                         await ch.delete()
@@ -2138,25 +2152,87 @@ def register_routes(
                             await asyncio.sleep(0.3)
                         except Exception:
                             pass
+
+                if clone_meta:
+                    await broadcast({"type": "job", "data": {"job": "clone", "done": False, "stage": "Cloning server name & icon..."}})
+                    try:
+                        icon_bytes = await src.icon.read() if src.icon else None
+                        await dst.edit(name=src.name, icon=icon_bytes)
+                    except Exception:
+                        try:
+                            await dst.edit(name=src.name)
+                        except Exception:
+                            pass
+
+                await broadcast({"type": "job", "data": {"job": "clone", "done": False, "stage": f"Cloning {len(src.roles)} roles..."}})
+                role_map: dict[int, discord.Role] = {}
                 for r_obj in reversed(src.roles):
                     if not r_obj.is_default() and not r_obj.managed:
                         try:
-                            await dst.create_role(name=r_obj.name, permissions=r_obj.permissions, colour=r_obj.colour, hoist=r_obj.hoist, mentionable=r_obj.mentionable)
+                            new_r = await dst.create_role(
+                                name=r_obj.name,
+                                permissions=r_obj.permissions,
+                                colour=r_obj.colour,
+                                hoist=r_obj.hoist,
+                                mentionable=r_obj.mentionable,
+                            )
+                            role_map[r_obj.id] = new_r
                             await asyncio.sleep(0.35)
                         except Exception:
                             pass
-                for cat in src.categories:
+
+                await broadcast({"type": "job", "data": {"job": "clone", "done": False, "stage": "Cloning categories & channels..."}})
+                for cat in sorted(src.categories, key=lambda c: getattr(c, "position", 0)):
                     try:
-                        ncat = await dst.create_category(name=cat.name)
-                        for ch in cat.channels:
+                        ncat = await dst.create_category(name=cat.name, overwrites=_map_overwrites(cat.overwrites, role_map))
+                        for ch in sorted(cat.channels, key=lambda c: getattr(c, "position", 0)):
+                            ow = _map_overwrites(ch.overwrites, role_map)
                             if isinstance(ch, discord.TextChannel):
-                                await dst.create_text_channel(name=ch.name, category=ncat, topic=ch.topic, slowmode_delay=ch.slowmode_delay)
+                                await dst.create_text_channel(
+                                    name=ch.name, category=ncat, topic=ch.topic,
+                                    slowmode_delay=ch.slowmode_delay, nsfw=ch.nsfw, overwrites=ow,
+                                )
                             elif isinstance(ch, discord.VoiceChannel):
-                                await dst.create_voice_channel(name=ch.name, category=ncat)
+                                await dst.create_voice_channel(
+                                    name=ch.name, category=ncat,
+                                    user_limit=ch.user_limit, overwrites=ow,
+                                )
                             await asyncio.sleep(0.35)
                     except Exception:
                         pass
-                await broadcast({"type": "job", "data": {"job": "clone", "done": True, "source": src.name, "target": dst.name}})
+
+                for ch in sorted(src.channels, key=lambda c: getattr(c, "position", 0)):
+                    if getattr(ch, "category", None) is not None or isinstance(ch, discord.CategoryChannel):
+                        continue
+                    try:
+                        ow = _map_overwrites(ch.overwrites, role_map)
+                        if isinstance(ch, discord.TextChannel):
+                            await dst.create_text_channel(
+                                name=ch.name, topic=ch.topic,
+                                slowmode_delay=ch.slowmode_delay, nsfw=ch.nsfw, overwrites=ow,
+                            )
+                        elif isinstance(ch, discord.VoiceChannel):
+                            await dst.create_voice_channel(name=ch.name, user_limit=ch.user_limit, overwrites=ow)
+                        await asyncio.sleep(0.35)
+                    except Exception:
+                        pass
+
+                emojis_cloned = 0
+                if clone_emojis and getattr(src, "emojis", None):
+                    await broadcast({"type": "job", "data": {"job": "clone", "done": False, "stage": "Cloning emojis..."}})
+                    for em in list(src.emojis)[:25]:
+                        try:
+                            img_bytes = await em.read()
+                            await dst.create_custom_emoji(name=em.name, image=img_bytes)
+                            emojis_cloned += 1
+                            await asyncio.sleep(0.6)
+                        except Exception:
+                            break
+
+                await broadcast({
+                    "type": "job",
+                    "data": {"job": "clone", "done": True, "source": src.name, "target": dst.name, "emojis": emojis_cloned},
+                })
             except Exception as exc:
                 await broadcast({"type": "job", "data": {"job": "clone", "done": True, "error": str(exc)}})
 
@@ -3209,10 +3285,11 @@ def register_routes(
 
     async def dms_close_bulk(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
+        b = _active_bot(request)
         data = await _body(request)
         count = max(1, min(int(data.get("count", 15)), 50))
         closed = 0
-        for ch in list(getattr(bot, "private_channels", []) or []):
+        for ch in list(getattr(b, "private_channels", []) or []):
             if closed >= count:
                 break
             if isinstance(ch, discord.DMChannel):
@@ -3223,6 +3300,205 @@ def register_routes(
                 except Exception:
                     pass
         return _json({"ok": True, "closed": closed})
+
+    async def scrape_media(request: web.Request) -> web.Response:
+        """Scan up to 500 messages in a channel/DM and extract images, videos, files, invites, and URLs."""
+        import re as _re
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        cid_raw = str(data.get("channel_id", "")).strip()
+        if not cid_raw.isdigit():
+            return _json({"error": "Valid numeric channel_id required"}, status=400)
+        cid = int(cid_raw)
+        limit = max(10, min(int(data.get("limit", 200) or 200), 500))
+
+        img_exts = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+        vid_exts = (".mp4", ".mov", ".webm", ".mkv")
+        url_re = _re.compile(r"https?://[^\s<>()\"']+", _re.IGNORECASE)
+        inv_re = _re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord\.com/invite)/[A-Za-z0-9-]+", _re.IGNORECASE)
+
+        images: list[str] = []
+        videos: list[str] = []
+        files: list[str] = []
+        invites: list[str] = []
+        links: list[str] = []
+        seen: set[str] = set()
+
+        def _classify(u: str) -> None:
+            clean = u.strip()
+            if not clean or clean in seen:
+                return
+            seen.add(clean)
+            low = clean.split("?")[0].lower()
+            if low.endswith(img_exts):
+                images.append(clean)
+            elif low.endswith(vid_exts):
+                videos.append(clean)
+            elif inv_re.search(clean):
+                invites.append(clean)
+            else:
+                links.append(clean)
+
+        scanned = 0
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            before = ""
+            while scanned < limit:
+                batch = min(100, limit - scanned)
+                qs = f"limit={batch}" + (f"&before={before}" if before else "")
+                mr = await _view_rest("GET", f"/channels/{cid}/messages?{qs}", vtok)
+                if mr.status_code != 200:
+                    return _json({"error": f"Discord HTTP {mr.status_code}"}, status=mr.status_code)
+                msgs = mr.json() or []
+                if not msgs:
+                    break
+                for m in msgs:
+                    scanned += 1
+                    for a in (m.get("attachments") or []):
+                        u = a.get("url") or ""
+                        low = u.split("?")[0].lower()
+                        if low.endswith(img_exts) or low.endswith(vid_exts):
+                            _classify(u)
+                        elif u and u not in seen:
+                            seen.add(u)
+                            files.append(u)
+                    for e in (m.get("embeds") or []):
+                        for k in ("image", "thumbnail"):
+                            eu = ((e.get(k) or {}).get("url")) or ""
+                            if eu:
+                                _classify(eu)
+                    content = m.get("content") or ""
+                    for inv in inv_re.findall(content):
+                        _classify(inv if inv.startswith("http") else f"https://{inv}")
+                    for u in url_re.findall(content):
+                        _classify(u)
+                before = str(msgs[-1].get("id", ""))
+                if len(msgs) < batch:
+                    break
+        else:
+            b = _active_bot(request)
+            ch = await _resolve_channel(cid, b)
+            if not ch:
+                return _json({"error": "Channel not found"}, status=404)
+            async for m in ch.history(limit=limit, oldest_first=False):
+                scanned += 1
+                for a in getattr(m, "attachments", []) or []:
+                    u = str(a.url)
+                    low = u.split("?")[0].lower()
+                    if low.endswith(img_exts) or low.endswith(vid_exts):
+                        _classify(u)
+                    elif u not in seen:
+                        seen.add(u)
+                        files.append(u)
+                for e in getattr(m, "embeds", []) or []:
+                    if getattr(e, "image", None) and getattr(e.image, "url", None):
+                        _classify(str(e.image.url))
+                    if getattr(e, "thumbnail", None) and getattr(e.thumbnail, "url", None):
+                        _classify(str(e.thumbnail.url))
+                content = m.content or ""
+                for inv in inv_re.findall(content):
+                    _classify(inv if inv.startswith("http") else f"https://{inv}")
+                for u in url_re.findall(content):
+                    _classify(u)
+
+        return _json({
+            "channel_id": str(cid),
+            "scanned": scanned,
+            "images": images[:120],
+            "videos": videos[:60],
+            "files": files[:60],
+            "invites": invites[:60],
+            "links": links[:120],
+        })
+
+    async def massdm_handler(request: web.Request) -> web.Response:
+        """GET status / POST start or stop Mass DM Broadcaster on active bot instance."""
+        auth.authenticate_request(request)
+        b = _active_bot(request)
+        st = getattr(b, "_massdm_state", None)
+        if not isinstance(st, dict):
+            st = {"running": False, "sent": 0, "failed": 0, "total": 0, "status_line": "Standby"}
+            b._massdm_state = st
+
+        if request.method == "GET":
+            return _json(st)
+
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        action = str(data.get("action", "start")).strip().lower()
+        if action == "stop":
+            b._massdm_cancel = True
+            st["status_line"] = "Stopping..."
+            return _json({"ok": True, **st})
+
+        if st.get("running"):
+            return _json({"error": "Mass DM broadcast already running"}, status=409)
+
+        msg_tpl = str(data.get("message", "")).strip()[:2000]
+        if not msg_tpl:
+            return _json({"error": "Message text is required"}, status=400)
+        mode = str(data.get("target_mode", "friends")).strip().lower()
+        min_d = max(1.0, min(float(data.get("min_delay", 3.5) or 3.5), 30.0))
+        max_d = max(min_d, min(float(data.get("max_delay", 7.0) or 7.0), 60.0))
+        cap = max(1, min(int(data.get("limit", 40) or 40), 200))
+
+        targets: list[Any] = []
+        if mode == "friends":
+            for rel in getattr(b, "relationships", []) or []:
+                if "friend" in str(getattr(rel, "type", "")).lower() and getattr(rel, "user", None):
+                    targets.append(rel.user)
+            if not targets:
+                targets = list(getattr(b, "friends", []) or [])
+        elif mode == "guild":
+            gid_str = str(data.get("guild_id", "")).strip()
+            g = b.get_guild(int(gid_str)) if gid_str.isdigit() else None
+            if not g:
+                return _json({"error": "Valid guild_id required for guild target"}, status=400)
+            my_id = b.user.id if getattr(b, "user", None) else 0
+            targets = [m for m in getattr(g, "members", []) or [] if not m.bot and m.id != my_id]
+        elif mode == "custom":
+            raw_ids = [x.strip() for x in str(data.get("user_ids", "")).replace("\n", ",").split(",") if x.strip().isdigit()]
+            for uid_s in raw_ids:
+                u = b.get_user(int(uid_s))
+                if not u:
+                    try:
+                        u = await b.fetch_user(int(uid_s))
+                    except Exception:
+                        u = None
+                if u:
+                    targets.append(u)
+
+        targets = targets[:cap]
+        if not targets:
+            return _json({"error": "No valid recipients resolved"}, status=400)
+
+        b._massdm_cancel = False
+        st.update({"running": True, "sent": 0, "failed": 0, "total": len(targets), "status_line": f"Starting broadcast to {len(targets)} users..."})
+
+        async def _run_massdm() -> None:
+            try:
+                for u in targets:
+                    if getattr(b, "_massdm_cancel", False):
+                        st["status_line"] = "Cancelled by user"
+                        break
+                    disp = getattr(u, "global_name", None) or getattr(u, "name", None) or str(u)
+                    body_txt = msg_tpl.replace("{user}", disp).replace("{username}", str(u))
+                    try:
+                        await u.send(body_txt)
+                        st["sent"] += 1
+                    except Exception:
+                        st["failed"] += 1
+                    st["status_line"] = f"Sent {st['sent']}/{st['total']} (failed {st['failed']})"
+                    await broadcast({"type": "job", "data": {"job": "massdm", **st}})
+                    await asyncio.sleep(random.uniform(min_d, max_d))
+                else:
+                    st["status_line"] = f"Done · Sent {st['sent']}/{st['total']}"
+            finally:
+                st["running"] = False
+                await broadcast({"type": "job", "data": {"job": "massdm", **st}})
+
+        asyncio.create_task(_run_massdm())
+        return _json({"ok": True, **st})
 
     async def guild_members_search(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
@@ -3409,6 +3685,7 @@ def register_routes(
     r.add_post("/api/v1/tools/checktoken", checktoken_tool)
     r.add_post("/api/v1/tools/invite-inspect", invite_inspect)
     r.add_post("/api/v1/tools/steal-emoji", steal_emoji)
+    r.add_post("/api/v1/tools/scrape-media", scrape_media)
     r.add_post("/api/v1/tools/translate", translate_tool)
     r.add_post("/api/v1/tools/qr", qr_tool)
     r.add_post("/api/v1/tools/encode", encode_tool)
@@ -3457,6 +3734,8 @@ def register_routes(
     r.add_delete("/api/v1/afk/pings", afk_pings_handler)
     r.add_get("/api/v1/dms", list_dms)
     r.add_post("/api/v1/dms/close-bulk", dms_close_bulk)
+    r.add_get("/api/v1/dms/broadcast", massdm_handler)
+    r.add_post("/api/v1/dms/broadcast", massdm_handler)
     r.add_get("/api/v1/dms/{id}/messages", dm_messages_get)
     r.add_post("/api/v1/dms/{id}/messages", dm_messages_post)
     r.add_get("/api/v1/dms/{id}/export", export_dm)

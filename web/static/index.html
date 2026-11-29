@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/animejs@3.2.2/lib/anime.min.js" defer></script>
-  <link rel="stylesheet" href="/static/app.css?v=20261129a" />
+  <link rel="stylesheet" href="/static/app.css?v=20261129b" />
 </head>
 <body>
   <div class="ambient-aurora" aria-hidden="true"></div>
@@ -903,6 +903,22 @@
             <div id="sniper-ig-list" class="token-list"></div>
           </div>
         </div>
+
+        <div class="bento-card bento-surface stagger-item">
+          <div class="block-head">
+            <div>
+              <h2>Media &amp; Link Ripper</h2>
+              <p class="muted">Extract images, videos, invites, and URLs from any channel or DM</p>
+            </div>
+            <button type="button" id="btn-scrape-dl" class="btn-tonal sm hidden">Download .TXT</button>
+          </div>
+          <div class="inline-form">
+            <input id="media-scrape-cid" type="text" placeholder="Channel or DM ID" class="mono" />
+            <input id="media-scrape-limit" type="number" value="200" min="10" max="500" style="max-width:90px;" />
+            <button type="button" id="btn-scrape-media" class="btn-expressive sm">Scrape</button>
+          </div>
+          <div id="media-scrape-out" class="data-list" style="max-height:340px;overflow-y:auto;"></div>
+        </div>
       </section>
 
       <!-- View: Servers & Voice (Accessed via Menu Bar) -->
@@ -1536,6 +1552,35 @@
             </div>
             <div id="bookmarks-list" class="data-list"></div>
           </div>
+
+          <div class="bento-card bento-surface stagger-item">
+            <div class="block-head">
+              <div>
+                <h2>Mass DM Broadcaster</h2>
+                <p id="mdm-status" class="muted">Send templated DMs ({user}) with randomized human pacing</p>
+              </div>
+              <span id="mdm-badge" class="gold-chip mono">Standby</span>
+            </div>
+            <div class="stack-form">
+              <div class="inline-form">
+                <select id="mdm-mode">
+                  <option value="friends">All Friends</option>
+                  <option value="guild">Guild Members</option>
+                  <option value="custom">Custom User IDs</option>
+                </select>
+                <input id="mdm-gid" type="text" placeholder="Guild ID" class="mono hidden" />
+                <input id="mdm-limit" type="number" value="40" min="1" max="200" title="Max recipients" style="max-width:85px;" />
+              </div>
+              <textarea id="mdm-uids" rows="2" placeholder="Comma or newline separated User IDs..." class="mono hidden"></textarea>
+              <textarea id="mdm-msg" rows="2" placeholder="Hey {user}, check this out..."></textarea>
+              <div class="inline-form">
+                <input id="mdm-min-d" type="number" value="3.5" min="1" max="30" step="0.5" title="Min delay (s)" style="max-width:95px;" />
+                <input id="mdm-max-d" type="number" value="7.0" min="1" max="60" step="0.5" title="Max delay (s)" style="max-width:95px;" />
+                <button type="button" id="btn-mdm-start" class="btn-expressive sm">Start Broadcast</button>
+                <button type="button" id="btn-mdm-stop" class="btn-danger-tonal sm">Stop</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1730,6 +1775,6 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=20261129a"></script>
+  <script src="/static/app.js?v=20261129b"></script>
 </body>
 </html>

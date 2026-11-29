@@ -832,6 +832,12 @@ function handleJobProgress(d) {
     $("#vanity-badge").textContent = `Dropped: ${d.code}`;
   } else if (d.job === "quests") {
     renderQuestsState(d);
+  } else if (d.job === "massdm") {
+    if ($("#mdm-status")) $("#mdm-status").textContent = d.status_line || "Standby";
+    if ($("#mdm-badge")) $("#mdm-badge").textContent = d.running ? `${d.sent}/${d.total}` : "Standby";
+  } else if (d.job === "clone") {
+    if (d.done) toast(d.error ? `Clone error: ${d.error}` : `Cloned ${d.source} → ${d.target} (${d.emojis || 0} emojis)`);
+    else if (d.stage) toast(d.stage);
   }
 }
 
@@ -1300,6 +1306,83 @@ $("#btn-exit-view-mode")?.addEventListener("click", async () => {
   sessionStorage.removeItem("globe_view_account");
   toast("Returned to active selfbot account");
   await _refreshViewedDashboard();
+});
+
+// ── Media & Link Ripper + Mass DM Broadcaster ─────────────
+let _lastScrapeTxt = "";
+
+$("#btn-scrape-media")?.addEventListener("click", async () => {
+  const cid = $("#media-scrape-cid")?.value.trim();
+  const limit = Number($("#media-scrape-limit")?.value || 200);
+  if (!cid) return toast("Enter a Channel or DM ID");
+  const btn = $("#btn-scrape-media");
+  btn.disabled = true;
+  btn.textContent = "Scraping…";
+  try {
+    const res = await api("/api/v1/tools/scrape-media", { method: "POST", body: { channel_id: cid, limit } });
+    const allUrls = [...(res.images || []), ...(res.videos || []), ...(res.files || []), ...(res.invites || []), ...(res.links || [])];
+    _lastScrapeTxt = allUrls.join("\n");
+    $("#btn-scrape-dl")?.classList.toggle("hidden", !allUrls.length);
+    const out = $("#media-scrape-out");
+    if (out) {
+      const thumbs = (res.images || []).slice(0, 24).map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" style="width:68px;height:68px;object-fit:cover;border-radius:10px;border:1px solid var(--border);" loading="lazy" /></a>`).join("");
+      const restLinks = [...(res.videos || []), ...(res.files || []), ...(res.invites || []), ...(res.links || [])].slice(0, 40).map((u) => `<div class="data-row"><a href="${esc(u)}" target="_blank" rel="noopener" class="mono" style="font-size:0.75rem;word-break:break-all;color:var(--gold-bright);">${esc(u)}</a></div>`).join("");
+      out.innerHTML = `<div class="muted mono" style="font-size:0.75rem;">Scanned ${res.scanned} msgs · ${res.images.length} imgs · ${res.videos.length} vids · ${res.invites.length} invites · ${res.links.length} links</div>${thumbs ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;">${thumbs}</div>` : ""}${restLinks}`;
+    }
+    toast(`Scraped ${allUrls.length} items from ${res.scanned} messages`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Scrape";
+  }
+});
+
+$("#btn-scrape-dl")?.addEventListener("click", () => {
+  if (!_lastScrapeTxt) return;
+  const blob = new Blob([_lastScrapeTxt], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `scraped_media_${Date.now()}.txt`;
+  a.click();
+});
+
+$("#mdm-mode")?.addEventListener("change", () => {
+  const m = $("#mdm-mode").value;
+  $("#mdm-gid")?.classList.toggle("hidden", m !== "guild");
+  $("#mdm-uids")?.classList.toggle("hidden", m !== "custom");
+});
+
+$("#btn-mdm-start")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/v1/dms/broadcast", {
+      method: "POST",
+      body: {
+        action: "start",
+        target_mode: $("#mdm-mode").value,
+        guild_id: $("#mdm-gid")?.value.trim() || "",
+        user_ids: $("#mdm-uids")?.value.trim() || "",
+        message: $("#mdm-msg")?.value.trim() || "",
+        min_delay: Number($("#mdm-min-d")?.value || 3.5),
+        max_delay: Number($("#mdm-max-d")?.value || 7.0),
+        limit: Number($("#mdm-limit")?.value || 40),
+      },
+    });
+    if ($("#mdm-status")) $("#mdm-status").textContent = res.status_line;
+    if ($("#mdm-badge")) $("#mdm-badge").textContent = `0/${res.total}`;
+    toast("Mass DM broadcast started");
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$("#btn-mdm-stop")?.addEventListener("click", async () => {
+  try {
+    await api("/api/v1/dms/broadcast", { method: "POST", body: { action: "stop" } });
+    toast("Stopping Mass DM broadcast…");
+  } catch (err) {
+    toast(err.message);
+  }
 });
 $("#btn-settings-token-save")?.addEventListener("click", async () => {
   const tok = $("#settings-active-token").value.trim();
