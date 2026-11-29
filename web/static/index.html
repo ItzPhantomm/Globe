@@ -1841,14 +1841,13 @@
             <div class="divider"></div>
             <div class="block-head">
               <div>
-                <h3>Sign in with Google Account (OAuth 2.0 for Gemini)</h3>
-                <p class="muted">Use your own Google Cloud OAuth Client ID &amp; Secret to auth Gemini with your Google account</p>
+                <h3>Sign in with Google Account</h3>
+                <p class="muted">Generates a Google sign-in link — authorize with your Google account and you're done</p>
               </div>
               <button type="button" id="btn-ai-google-auth" class="btn-expressive sm">Sign in with Google</button>
             </div>
-            <div class="inline-form">
-              <input id="ai-g-cid" type="text" placeholder="Google OAuth Client ID" class="mono" />
-              <input id="ai-g-csec" type="password" placeholder="Google OAuth Client Secret" class="mono" />
+            <div id="ai-google-link-wrap" class="hidden" style="padding:8px 10px;border-radius:10px;background:var(--bg-high);">
+              <a id="ai-google-link" href="#" target="_blank" rel="noopener" class="mono" style="font-size:0.78rem;color:var(--gold-bright);word-break:break-all;"></a>
             </div>
           </div>
         </div>
@@ -1898,6 +1897,6 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=20261129c"></script>
+  <script src="/static/app.js?v=20261129d"></script>
 </body>
 </html>

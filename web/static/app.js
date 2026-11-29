@@ -1571,12 +1571,13 @@ $("#btn-ai-save-prov")?.addEventListener("click", async () => {
 });
 
 $("#btn-ai-google-auth")?.addEventListener("click", async () => {
-  const cid = $("#ai-g-cid")?.value.trim();
-  const csec = $("#ai-g-csec")?.value.trim();
-  if (!cid || !csec) return toast("Enter Google OAuth Client ID & Client Secret");
   try {
-    const res = await api(`/api/v1/ai/google/start?client_id=${encodeURIComponent(cid)}&client_secret=${encodeURIComponent(csec)}`);
+    const res = await api("/api/v1/ai/google/start");
     if (res.auth_url) {
+      const wrap = $("#ai-google-link-wrap");
+      const link = $("#ai-google-link");
+      if (link) { link.href = res.auth_url; link.textContent = res.auth_url; }
+      wrap?.classList.remove("hidden");
       window.open(res.auth_url, "globe_google_oauth", "width=520,height=640");
     }
   } catch (err) {

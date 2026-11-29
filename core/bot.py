@@ -271,7 +271,12 @@ class GlobeBot(commands.Bot):
                         pass
 
         # Smart AI Auto-Replier (DM / @mention)
-        if self.user and message.author.id != self.user.id and not getattr(message.author, "bot", False):
+        if (
+            self.user
+            and message.author.id != self.user.id
+            and not getattr(message.author, "bot", False)
+            and getattr(message, "webhook_id", None) is None
+        ):
             asyncio.create_task(self._maybe_ai_reply(message))
 
         # No-prefix handling for selfbot account
@@ -310,6 +315,11 @@ class GlobeBot(commands.Bot):
             if not cfg.get("enabled"):
                 return
             if cfg.get("afk_only") and not self._afk_active:
+                return
+            if getattr(message.author, "bot", False) or getattr(message, "webhook_id", None) is not None:
+                return
+            raw_txt = (message.content or "").strip()
+            if not raw_txt or raw_txt.startswith(("!", "?", "/", settings.prefix)):
                 return
 
             is_dm = message.guild is None

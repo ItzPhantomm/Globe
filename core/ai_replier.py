@@ -279,6 +279,8 @@ async def run_style_setup(
             dm_msgs.reverse()
             for m in dm_msgs:
                 total_scanned += 1
+                if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
+                    continue
                 txt = (m.content or "").strip()
                 if not txt:
                     continue
@@ -331,6 +333,8 @@ async def run_style_setup(
                 for m in ch_msgs:
                     g_collected += 1
                     total_scanned += 1
+                    if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
+                        continue
                     txt = (m.content or "").strip()
                     if not txt:
                         continue

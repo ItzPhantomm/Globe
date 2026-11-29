@@ -3760,14 +3760,17 @@ def register_routes(
         from urllib.parse import urlencode
         import secrets as _secrets
         auth.authenticate_request(request)
-        cid = request.query.get("client_id", "").strip()
-        csec = request.query.get("client_secret", "").strip()
-        if not cid or not csec:
-            return _json({"error": "Google OAuth Client ID and Client Secret required"}, status=400)
-        state = _secrets.token_urlsafe(16)
+        cid = (request.query.get("client_id", "") or settings.google_oauth_client_id).strip()
+        csec = (request.query.get("client_secret", "") or settings.google_oauth_client_secret).strip()
         proto = request.headers.get("X-Forwarded-Proto", request.scheme)
         host = request.headers.get("Host", f"{settings.dashboard_host}:{settings.dashboard_port}")
         redirect_uri = f"{proto}://{host}/api/v1/ai/google/callback"
+        if not cid or not csec:
+            return _json({
+                "error": f"Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in .env (redirect URI: {redirect_uri})",
+                "redirect_uri": redirect_uri,
+            }, status=400)
+        state = _secrets.token_urlsafe(16)
         _google_oauth_pending[state] = {"client_id": cid, "client_secret": csec, "redirect_uri": redirect_uri}
         qs = urlencode({
             "client_id": cid,
