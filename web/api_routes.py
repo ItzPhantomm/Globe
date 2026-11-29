@@ -2912,6 +2912,12 @@ def register_routes(
         tok = auth.get_account_token(aid) if aid else str(data.get("token", "")).strip()
         if not tok:
             return _json({"error": "Account token not found in vault."}, status=404)
+        try:
+            await _verify_discord_token(tok)
+        except ValueError as exc:
+            return _json({"error": f"Cannot switch — {exc}"}, status=400)
+        except Exception as exc:
+            return _json({"error": f"Token check failed: {exc}"}, status=503)
         _activate_token_and_restart(tok)
         return _json({"ok": True, "restarting": True, "account_id": aid})
 
