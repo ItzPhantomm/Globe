@@ -75,6 +75,8 @@ class Quests(commands.Cog):
         self._http: httpx.AsyncClient | None = None
         self._running: bool = False
         self._cancel: bool = False
+        self._unloading: bool = False
+        self._resume_checked: bool = False
         self._task: asyncio.Task | None = None
         self._orb_balance: int = 0
         self._completed_session_orbs: int = 0
@@ -160,11 +162,32 @@ class Quests(commands.Cog):
         }
 
     async def cog_unload(self) -> None:
+        self._unloading = True
         self._cancel = True
         if self._task and not self._task.done():
             self._task.cancel()
         if self._http and not self._http.is_closed:
             await self._http.aclose()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        """Auto-resume quest runner after VPS/PM2 restart if it was active."""
+        if self._resume_checked:
+            return
+        self._resume_checked = True
+        try:
+            from data.tracker import tracker
+            if tracker.get_state("quest_runner_active") == "1" and not self._running:
+                async def _delayed_resume() -> None:
+                    await asyncio.sleep(2.5)
+                    if not self._running and not self._unloading:
+                        log_info("Resuming Orb quest runner after restart...")
+                        cb = getattr(self.bot, "_dashboard_broadcast", None)
+                        await self.start_runner(cb)
+
+                asyncio.create_task(_delayed_resume())
+        except Exception as exc:
+            log_warn(f"Quest auto-resume check failed: {exc}")
 
     @staticmethod
     def _is_expired(expires_at: str | None) -> bool:
@@ -319,175 +342,238 @@ class Quests(commands.Cog):
             except Exception:
                 pass
 
+    async def _post_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        hdrs: dict[str, str],
+        payload: dict[str, Any],
+        max_attempts: int = 4,
+    ) -> httpx.Response | None:
+        """POST with retry + cancelable backoff for 429, 5xx, and transient network errors."""
+        for attempt in range(max_attempts):
+            if self._cancel:
+                return None
+            try:
+                resp = await client.post(url, headers=hdrs, json=payload)
+                if resp.status_code == 429:
+                    try:
+                        retry_s = float(resp.json().get("retry_after", 5.0) or 5.0)
+                    except Exception:
+                        retry_s = 5.0
+                    if await self._sleep_cancelable(min(30.0, retry_s + 1.0)):
+                        return None
+                    continue
+                if resp.status_code >= 500 and attempt < max_attempts - 1:
+                    if await self._sleep_cancelable(2.0 * (attempt + 1)):
+                        return None
+                    continue
+                return resp
+            except (httpx.HTTPError, OSError, asyncio.TimeoutError) as exc:
+                log_warn(f"Quest HTTP error (attempt {attempt + 1}/{max_attempts}): {exc}")
+                if attempt < max_attempts - 1:
+                    if await self._sleep_cancelable(2.5 * (attempt + 1)):
+                        return None
+        return None
+
     async def start_runner(self, broadcast: Callable[[dict[str, Any]], Any] | None = None) -> bool:
         """Start humanized background Orb quest runner."""
         if self._running:
             return False
         self._running = True
         self._cancel = False
+        self._unloading = False
         self._completed_session_orbs = 0
+        self._save_state("quest_runner_active", "1")
         self._status_line = "Syncing pending quests..."
         await self._emit(broadcast)
 
         async def _run() -> None:
             client = self._get_client()
+            failed_attempts: dict[str, int] = {}
             try:
-                await self.sync_state()
-                targets = self.filtered_pending_quests()
-                if not targets:
-                    uncompleted = [q for q in self._quests_cache if not q["completed"] and not q["expired"]]
-                    if uncompleted:
-                        self._status_line = f"{len(uncompleted)} pending quest(s) skipped by Orbs-only / task filters"
-                    else:
-                        self._status_line = "No eligible pending quests found"
-                    await self._emit(broadcast)
-                    return
-
-                is_stealth = self._config.get("pace_mode", "stealth") == "stealth"
-                for q in targets:
-                    if self._cancel:
-                        break
-                    qid = q["id"]
-                    self._current_quest_id = qid
-                    self._current_quest_name = q["name"]
-                    hdrs = self._headers()
-
-                    # Optional auto-enrollment with human reaction pause
-                    if not q["enrolled"] and self._config.get("auto_enroll", True):
-                        self._status_line = f"Enrolling in {q['name']}..."
-                        await self._emit(broadcast)
-                        if await self._sleep_cancelable(random.uniform(1.8, 3.8)):
-                            break
-                        er = await client.post(
-                            f"https://discord.com/api/v9/quests/{qid}/enroll",
-                            headers=hdrs,
-                            json={"location": 11, "is_targeted": False},
-                        )
-                        if er.status_code == 429:
-                            retry_s = float(er.json().get("retry_after", 5.0) or 5.0)
-                            await self._sleep_cancelable(retry_s + 1.0)
-                        elif er.status_code in (200, 204):
-                            q["enrolled"] = True
+                while not self._cancel:
+                    await self.sync_state()
+                    targets = [
+                        q for q in self.filtered_pending_quests()
+                        if failed_attempts.get(q["id"], 0) < 3
+                    ]
+                    if not targets:
+                        uncompleted = [q for q in self._quests_cache if not q["completed"] and not q["expired"]]
+                        if uncompleted and not failed_attempts:
+                            self._status_line = f"{len(uncompleted)} pending quest(s) skipped by Orbs-only / task filters"
+                        elif failed_attempts:
+                            self._status_line = "Finished eligible quests (some skipped after retries)"
                         else:
-                            log_warn(f"Quest enroll failed ({er.status_code}): {er.text[:140]}")
-                            self._status_line = f"Enroll failed HTTP {er.status_code} on {q['name']}"
-                            await self._emit(broadcast)
-
-                    needed = max(1, int(q["seconds_needed"]))
-                    done_s = float(q["seconds_done"])
-                    ttype = q["task_type"]
-
-                    if ttype in ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"):
-                        # Humanized scrubbed progression respecting wall-clock guardrails
-                        step_min, step_max = (4.0, 6.0) if is_stealth else (6.0, 8.0)
-                        wait_min, wait_max = (3.2, 4.8) if is_stealth else (2.2, 3.2)
-                        fail_streak = 0
-                        while done_s < needed and not self._cancel:
-                            next_s = min(float(needed), done_s + random.uniform(step_min, step_max))
-                            self._status_line = f"Watching {q['name']} ({int(next_s)}/{needed}s)"
-                            vr = await client.post(
-                                f"https://discord.com/api/v9/quests/{qid}/video-progress",
-                                headers=hdrs,
-                                json={"timestamp": round(next_s, 3)},
-                            )
-                            if vr.status_code == 429:
-                                retry_s = float(vr.json().get("retry_after", 4.0) or 4.0)
-                                await self._sleep_cancelable(retry_s + 0.8)
-                                continue
-                            if vr.status_code == 200:
-                                fail_streak = 0
-                                done_s = next_s
-                                q["seconds_done"] = round(done_s, 1)
-                                q["pct"] = min(100, int((done_s / needed) * 100))
-                                body = vr.json()
-                                if body.get("completed_at"):
-                                    q["completed"] = True
-                                    q["pct"] = 100
-                                    break
-                            elif vr.status_code == 400 and fail_streak < 5:
-                                # Wall-clock guardrail hit; pace 1:1 and retry
-                                fail_streak += 1
-                                step_min, step_max = 1.5, 2.5
-                                wait_min, wait_max = 3.0, 4.0
-                                await self._sleep_cancelable(3.0)
-                                continue
-                            else:
-                                log_warn(f"Video quest progress error ({vr.status_code}): {vr.text[:140]}")
-                                self._status_line = f"Video error HTTP {vr.status_code} on {q['name']}"
-                                await self._emit(broadcast)
-                                break
-                            await self._emit(broadcast)
-                            if done_s >= needed:
-                                break
-                            if await self._sleep_cancelable(random.uniform(wait_min, wait_max)):
-                                break
-                    else:
-                        # Play / Activity / Stream heartbeat loop with realistic cadence & jitter
-                        hb_min, hb_max = (22.0, 32.0) if is_stealth else (16.0, 21.0)
-                        app_id = q["application_id"]
-                        while not self._cancel:
-                            self._status_line = f"Playing {q['game_name']} ({int(done_s)}/{needed}s)"
-                            await self._emit(broadcast)
-                            payload: dict[str, Any] = {"terminal": False}
-                            if ttype in ("PLAY_ACTIVITY", "STREAM_ON_DESKTOP"):
-                                payload["stream_key"] = f"call:{qid}:1"
-                            elif app_id:
-                                payload["application_id"] = app_id
-
-                            hr = await client.post(
-                                f"https://discord.com/api/v9/quests/{qid}/heartbeat",
-                                headers=hdrs,
-                                json=payload,
-                            )
-                            if hr.status_code == 429:
-                                retry_s = float(hr.json().get("retry_after", 6.0) or 6.0)
-                                await self._sleep_cancelable(retry_s + 1.0)
-                                continue
-                            if hr.status_code == 200:
-                                hdata = hr.json()
-                                prog = ((hdata.get("progress") or {}).get(ttype) or {}).get("value")
-                                if prog is not None:
-                                    done_s = float(prog)
-                                else:
-                                    done_s = min(float(needed), done_s + hb_min)
-                                q["seconds_done"] = round(done_s, 1)
-                                q["pct"] = min(100, int((done_s / needed) * 100))
-                                if hdata.get("completed_at") or done_s >= needed:
-                                    payload["terminal"] = True
-                                    await client.post(
-                                        f"https://discord.com/api/v9/quests/{qid}/heartbeat",
-                                        headers=hdrs,
-                                        json=payload,
-                                    )
-                                    q["completed"] = True
-                                    q["pct"] = 100
-                                    break
-                            else:
-                                log_warn(f"Quest heartbeat failed ({hr.status_code}): {hr.text[:140]}")
-                                self._status_line = f"Heartbeat HTTP {hr.status_code} on {q['name']}"
-                                await self._emit(broadcast)
-                                break
-
-                            if await self._sleep_cancelable(random.uniform(hb_min, hb_max)):
-                                break
-
-                    if q["completed"] or done_s >= needed:
-                        q["completed"] = True
-                        q["pct"] = 100
-                        earned = int(q.get("orb_reward") or 0)
-                        self._completed_session_orbs += earned
-                        self._completed_total_orbs += earned
-                        self._completed_count += 1
-                        self._save_state("quest_completed_orbs", str(self._completed_total_orbs))
-                        self._save_state("quest_completed_count", str(self._completed_count))
-                        log_info(f"Completed quest '{q['name']}' (+{earned} Orbs)")
-
-                    # Human pause between quests
-                    if await self._sleep_cancelable(random.uniform(3.0, 6.5)):
+                            self._status_line = "All pending quests finished"
+                        await self._emit(broadcast)
                         break
 
+                    is_stealth = self._config.get("pace_mode", "stealth") == "stealth"
+                    for q in targets:
+                        if self._cancel:
+                            break
+                        qid = q["id"]
+                        self._current_quest_id = qid
+                        self._current_quest_name = q["name"]
+                        hdrs = self._headers()
+
+                        try:
+                            # Optional auto-enrollment with human reaction pause
+                            if not q["enrolled"] and self._config.get("auto_enroll", True):
+                                self._status_line = f"Enrolling in {q['name']}..."
+                                await self._emit(broadcast)
+                                if await self._sleep_cancelable(random.uniform(1.8, 3.8)):
+                                    break
+                                er = await self._post_with_retry(
+                                    client,
+                                    f"https://discord.com/api/v9/quests/{qid}/enroll",
+                                    hdrs,
+                                    {"location": 11, "is_targeted": False},
+                                )
+                                if er is not None and er.status_code in (200, 204):
+                                    q["enrolled"] = True
+                                else:
+                                    code = er.status_code if er is not None else "NET"
+                                    log_warn(f"Quest enroll failed ({code}) on {q['name']}")
+                                    self._status_line = f"Enroll failed ({code}) on {q['name']}"
+                                    await self._emit(broadcast)
+                                    failed_attempts[qid] = failed_attempts.get(qid, 0) + 1
+                                    continue
+
+                            needed = max(1, int(q["seconds_needed"]))
+                            done_s = float(q["seconds_done"])
+                            ttype = q["task_type"]
+
+                            if ttype in ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"):
+                                step_min, step_max = (4.0, 6.0) if is_stealth else (6.0, 8.0)
+                                wait_min, wait_max = (3.2, 4.8) if is_stealth else (2.2, 3.2)
+                                fail_streak = 0
+                                while done_s < needed and not self._cancel:
+                                    next_s = min(float(needed), done_s + random.uniform(step_min, step_max))
+                                    self._status_line = f"Watching {q['name']} ({int(next_s)}/{needed}s)"
+                                    vr = await self._post_with_retry(
+                                        client,
+                                        f"https://discord.com/api/v9/quests/{qid}/video-progress",
+                                        hdrs,
+                                        {"timestamp": round(next_s, 3)},
+                                    )
+                                    if vr is not None and vr.status_code == 200:
+                                        fail_streak = 0
+                                        done_s = next_s
+                                        q["seconds_done"] = round(done_s, 1)
+                                        q["pct"] = min(100, int((done_s / needed) * 100))
+                                        body = vr.json()
+                                        if body.get("completed_at"):
+                                            q["completed"] = True
+                                            q["pct"] = 100
+                                            break
+                                    elif vr is not None and vr.status_code == 400 and fail_streak < 12:
+                                        # Wall-clock guardrail hit; pace 1:1 and retry
+                                        fail_streak += 1
+                                        step_min, step_max = 1.5, 2.5
+                                        wait_min, wait_max = 3.0, 4.0
+                                        if await self._sleep_cancelable(5.0):
+                                            break
+                                        continue
+                                    else:
+                                        code = vr.status_code if vr is not None else "NET"
+                                        txt = vr.text[:140] if vr is not None else "network timeout"
+                                        log_warn(f"Video quest progress error ({code}): {txt}")
+                                        self._status_line = f"Video error ({code}) on {q['name']}"
+                                        await self._emit(broadcast)
+                                        failed_attempts[qid] = failed_attempts.get(qid, 0) + 1
+                                        break
+                                    await self._emit(broadcast)
+                                    if done_s >= needed:
+                                        break
+                                    if await self._sleep_cancelable(random.uniform(wait_min, wait_max)):
+                                        break
+                            else:
+                                # Play / Activity / Stream heartbeat loop with realistic cadence & jitter
+                                hb_min, hb_max = (22.0, 32.0) if is_stealth else (16.0, 21.0)
+                                app_id = q["application_id"]
+                                hb_fail_streak = 0
+                                while not self._cancel:
+                                    self._status_line = f"Playing {q['game_name']} ({int(done_s)}/{needed}s)"
+                                    await self._emit(broadcast)
+                                    payload: dict[str, Any] = {"terminal": False}
+                                    if ttype in ("PLAY_ACTIVITY", "STREAM_ON_DESKTOP"):
+                                        payload["stream_key"] = f"call:{qid}:1"
+                                    elif app_id:
+                                        payload["application_id"] = app_id
+
+                                    hr = await self._post_with_retry(
+                                        client,
+                                        f"https://discord.com/api/v9/quests/{qid}/heartbeat",
+                                        hdrs,
+                                        payload,
+                                    )
+                                    if hr is not None and hr.status_code == 200:
+                                        hb_fail_streak = 0
+                                        hdata = hr.json()
+                                        prog = ((hdata.get("progress") or {}).get(ttype) or {}).get("value")
+                                        if prog is not None:
+                                            done_s = float(prog)
+                                        else:
+                                            done_s = min(float(needed), done_s + hb_min)
+                                        q["seconds_done"] = round(done_s, 1)
+                                        q["pct"] = min(100, int((done_s / needed) * 100))
+                                        if hdata.get("completed_at") or done_s >= needed:
+                                            payload["terminal"] = True
+                                            await self._post_with_retry(
+                                                client,
+                                                f"https://discord.com/api/v9/quests/{qid}/heartbeat",
+                                                hdrs,
+                                                payload,
+                                            )
+                                            q["completed"] = True
+                                            q["pct"] = 100
+                                            break
+                                    else:
+                                        hb_fail_streak += 1
+                                        code = hr.status_code if hr is not None else "NET"
+                                        txt = hr.text[:140] if hr is not None else "network timeout"
+                                        log_warn(f"Quest heartbeat failed ({code}, streak {hb_fail_streak}): {txt}")
+                                        if hb_fail_streak >= 3:
+                                            self._status_line = f"Heartbeat ({code}) on {q['name']}"
+                                            await self._emit(broadcast)
+                                            failed_attempts[qid] = failed_attempts.get(qid, 0) + 1
+                                            break
+                                        if await self._sleep_cancelable(8.0):
+                                            break
+                                        continue
+
+                                    if await self._sleep_cancelable(random.uniform(hb_min, hb_max)):
+                                        break
+
+                            if q["completed"] or done_s >= needed:
+                                q["completed"] = True
+                                q["pct"] = 100
+                                failed_attempts.pop(qid, None)
+                                earned = int(q.get("orb_reward") or 0)
+                                self._completed_session_orbs += earned
+                                self._completed_total_orbs += earned
+                                self._completed_count += 1
+                                self._save_state("quest_completed_orbs", str(self._completed_total_orbs))
+                                self._save_state("quest_completed_count", str(self._completed_count))
+                                log_info(f"Completed quest '{q['name']}' (+{earned} Orbs)")
+
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as q_exc:
+                            log_warn(f"Quest '{q['name']}' error (continuing): {q_exc}")
+                            failed_attempts[qid] = failed_attempts.get(qid, 0) + 1
+
+                        # Human pause between quests
+                        if await self._sleep_cancelable(random.uniform(3.0, 6.5)):
+                            break
+
                 await self.sync_state()
-                self._status_line = "Cancelled by user" if self._cancel else "All pending quests finished"
+                if self._cancel:
+                    self._status_line = "Stopped for restart" if self._unloading else "Cancelled by user"
+                elif not self.filtered_pending_quests():
+                    self._status_line = "All pending quests finished"
             except asyncio.CancelledError:
                 self._status_line = "Stopped"
             except Exception as exc:
@@ -495,6 +581,9 @@ class Quests(commands.Cog):
                 self._status_line = f"Error: {exc}"
             finally:
                 self._running = False
+                # Preserve quest_runner_active="1" across VPS/PM2 restarts; clear only on natural finish or user stop
+                if not self._unloading:
+                    self._save_state("quest_runner_active", "0")
                 self._cancel = False
                 self._current_quest_id = ""
                 self._current_quest_name = ""
@@ -504,6 +593,7 @@ class Quests(commands.Cog):
         return True
 
     def stop_runner(self) -> None:
+        self._save_state("quest_runner_active", "0")
         self._cancel = True
 
 
