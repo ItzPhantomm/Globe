@@ -840,8 +840,10 @@ function handleJobProgress(d) {
     else if (d.stage) toast(d.stage);
   } else if (d.job === "ai_setup") {
     const logEl = $("#ai-setup-log");
+    const totEl = $("#ai-setup-total");
+    if (totEl) totEl.textContent = `Total: ${d.msgs_collected || 0} msgs`;
     if (logEl) {
-      logEl.textContent += `\n• ${d.stage || ""} (${d.msgs_collected || 0} msgs)`;
+      logEl.textContent += `\n• ${d.stage || ""}`;
       logEl.scrollTop = logEl.scrollHeight;
     }
     if (d.done) {
@@ -1493,6 +1495,7 @@ $("#btn-ai-save-cfg")?.addEventListener("click", async () => {
 $("#btn-ai-setup")?.addEventListener("click", async () => {
   const btn = $("#btn-ai-setup");
   const logEl = $("#ai-setup-log");
+  if ($("#ai-setup-total")) $("#ai-setup-total").textContent = "Total: 0 msgs";
   if (logEl) logEl.textContent = "Starting style scan (top 10 DMs + top 3 servers, up to 300 msgs each)…";
   if (btn) { btn.disabled = true; btn.textContent = "Scanning…"; }
   try {

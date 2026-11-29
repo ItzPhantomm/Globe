@@ -245,12 +245,19 @@ async def run_style_setup(
     bio: str = "",
 ) -> dict[str, Any]:
     """Scan top 10 DMs (up to 300 msgs each) + top 3 servers (up to 300 msgs each) and build persona prompt."""
-    async def _emit(stage: str, msgs_collected: int, done: bool = False, **extra: Any) -> None:
+    async def _emit(stage: str, msgs_collected: int, done: bool = False, delta_msgs: int = 0, **extra: Any) -> None:
         if broadcast:
             try:
                 await broadcast({
                     "type": "job",
-                    "data": {"job": "ai_setup", "stage": stage, "msgs_collected": msgs_collected, "done": done, **extra},
+                    "data": {
+                        "job": "ai_setup",
+                        "stage": stage,
+                        "msgs_collected": msgs_collected,
+                        "delta_msgs": delta_msgs,
+                        "done": done,
+                        **extra,
+                    },
                 })
             except Exception:
                 pass
@@ -270,7 +277,7 @@ async def run_style_setup(
 
     for idx, dm in enumerate(top_dms, 1):
         name = getattr(getattr(dm, "recipient", None), "name", str(dm.id))
-        await _emit(f"Scanning DM {idx}/{len(top_dms)} (@{name})…", len(samples))
+        before_cnt = len(samples)
         prev_other = ""
         dm_msgs: list[Any] = []
         try:
@@ -294,10 +301,14 @@ async def run_style_setup(
                     prev_other = txt
         except Exception:
             pass
+        added = len(samples) - before_cnt
+        await _emit(f"DM {idx}/{len(top_dms)} (@{name}): +{added} msgs", len(samples), delta_msgs=added)
         await asyncio.sleep(0.25)
 
-    # 2. Top 3 servers you talk in most (ranked by guild activity / readable channels, up to 300 msgs each)
-    guild_scores: list[tuple[int, discord.Guild, list[discord.TextChannel]]] = []
+    # 2. Top 3 servers you talk in MOST (ranked by your actual message count via Discord search)
+    await _emit("Ranking servers by your message count…", len(samples))
+    tok = getattr(getattr(bot, "http", None), "token", "") or ""
+    candidate_guilds: list[tuple[int, discord.Guild, list[discord.TextChannel]]] = []
     for g in getattr(bot, "guilds", []) or []:
         me = getattr(g, "me", None) or (g.get_member(my_id) if hasattr(g, "get_member") else None)
         readable = []
@@ -309,15 +320,37 @@ async def run_style_setup(
             except Exception:
                 pass
         if readable:
-            # Prefer guilds with recent last_message_id on channels
-            score = max((int(getattr(c, "last_message_id", 0) or 0) for c in readable), default=0)
-            guild_scores.append((score, g, readable))
+            recent_sf = max((int(getattr(c, "last_message_id", 0) or 0) for c in readable), default=0)
+            candidate_guilds.append((recent_sf, g, readable))
 
-    guild_scores.sort(key=lambda x: x[0], reverse=True)
+    guild_scores: list[tuple[int, int, discord.Guild, list[discord.TextChannel]]] = []
+    sem = asyncio.Semaphore(4)
+
+    async def _count_my_msgs(recent_sf: int, g: discord.Guild, readable: list[discord.TextChannel]) -> tuple[int, int, discord.Guild, list[discord.TextChannel]]:
+        my_count = 0
+        if tok:
+            async with sem:
+                try:
+                    async with httpx.AsyncClient(timeout=8.0) as hc:
+                        sr = await hc.get(
+                            f"https://discord.com/api/v9/guilds/{g.id}/messages/search?author_id={my_id}",
+                            headers={"Authorization": tok},
+                        )
+                        if sr.status_code == 200:
+                            my_count = int((sr.json() or {}).get("total_results") or 0)
+                except Exception:
+                    pass
+                await asyncio.sleep(0.15)
+        return (my_count, recent_sf, g, readable)
+
+    if candidate_guilds:
+        guild_scores = list(await asyncio.gather(*[_count_my_msgs(rsf, g, rchs) for rsf, g, rchs in candidate_guilds]))
+        guild_scores.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
     top_guilds = guild_scores[:3]
 
-    for idx, (_, g, chs) in enumerate(top_guilds, 1):
-        await _emit(f"Scanning Server {idx}/{len(top_guilds)} ({g.name})…", len(samples))
+    for idx, (my_cnt, _, g, chs) in enumerate(top_guilds, 1):
+        before_cnt = len(samples)
         # Sort channels by recent activity and scan up to 300 msgs total per server
         chs.sort(key=lambda c: int(getattr(c, "last_message_id", 0) or 0), reverse=True)
         g_collected = 0
@@ -349,6 +382,8 @@ async def run_style_setup(
             except Exception:
                 pass
             await asyncio.sleep(0.2)
+        added = len(samples) - before_cnt
+        await _emit(f"Server {idx}/{len(top_guilds)} ({g.name} · {my_cnt} yours): +{added} msgs", len(samples), delta_msgs=added)
 
     await _emit(f"Analyzing {len(samples)} of your messages with AI…", len(samples))
 
