@@ -3,6 +3,9 @@ const $$ = (s) => Array.from(document.querySelectorAll(s));
 
 let CSRF = "";
 let WS = null;
+let VIEW_ACCOUNT_ID = sessionStorage.getItem("globe_view_account") || "";
+let _accountsCache = [];
+let _pendingSwitchAid = "";
 const latHistory = [];
 let hourlyActivity = [];
 let chartMode = "activity";
@@ -288,6 +291,9 @@ async function api(path, opts = {}) {
   }
   if (opts.method && opts.method !== "GET" && CSRF) {
     headers["X-Globe-CSRF"] = CSRF;
+  }
+  if (VIEW_ACCOUNT_ID) {
+    headers["X-Globe-View-Account"] = VIEW_ACCOUNT_ID;
   }
   const resp = await fetch(path, { ...opts, headers, credentials: "same-origin" });
   const data = await resp.json().catch(() => ({}));
@@ -963,6 +969,15 @@ async function loadOverview() {
     $("#acct-avatar").src = data.account.avatar;
     $("#pop-avatar").src = data.account.avatar;
   }
+  const vBanner = $("#view-mode-banner");
+  if (vBanner) {
+    if (data.viewing_account) {
+      $("#view-mode-text").textContent = `Viewing ${data.viewing_account.global_name || data.viewing_account.username} (@${data.viewing_account.username}) · Selfbot still running on @${data.viewing_account.active_bot}`;
+      vBanner.classList.remove("hidden");
+    } else {
+      vBanner.classList.add("hidden");
+    }
+  }
   if ($("#settings-token-masked")) $("#settings-token-masked").textContent = data.account.token_masked;
 
   $("#prefix-input").value = data.account.prefix;
@@ -1086,6 +1101,7 @@ async function loadAccounts() {
   try {
     const res = await api("/api/v1/accounts");
     const accounts = res.accounts || [];
+    _accountsCache = accounts;
 
     const popList = $("#pop-accounts-list");
     if (popList) {
@@ -1101,7 +1117,7 @@ async function loadAccounts() {
             </div>
             ${a.active
               ? `<span class="gold-chip mono">Active</span>`
-              : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}
+              : `${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}`}
           </div>`).join("")
         : `<div class="muted">Active session stored. Add another token below.</div>`;
     }
@@ -1122,23 +1138,22 @@ async function loadAccounts() {
               <button type="button" class="btn-ghost-sm" data-check-acct="${esc(a.id)}">Check</button>
               ${a.active
                 ? `<span class="gold-chip mono">Active</span>`
-                : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>
+                : `${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}
                    <button type="button" class="btn-danger-tonal sm" data-rm-acct="${esc(a.id)}">Remove</button>`}
             </div>
           </div>`).join("")
         : `<div class="muted">No saved accounts yet.</div>`;
     }
 
-    $$("[data-switch-acct]").forEach((btn) => btn.addEventListener("click", async () => {
+    $$("[data-switch-acct]").forEach((btn) => btn.addEventListener("click", () => {
       const aid = btn.dataset.switchAcct;
-      if (!confirm("Switch active bot session to this account and restart Globe?")) return;
-      try {
-        await api("/api/v1/accounts/switch", { method: "POST", body: { account_id: aid } });
-        toast("Switching account — restarting Globe...");
-        setTimeout(() => location.reload(), 3200);
-      } catch (err) {
-        toast(err.message);
-      }
+      const acct = _accountsCache.find((x) => x.id === aid) || { id: aid, username: aid, global_name: aid, avatar: "" };
+      _pendingSwitchAid = aid;
+      if ($("#sw-modal-avatar")) $("#sw-modal-avatar").src = acct.avatar || "";
+      if ($("#sw-modal-name")) $("#sw-modal-name").textContent = acct.global_name || acct.username;
+      if ($("#sw-modal-sub")) $("#sw-modal-sub").textContent = `@${acct.username}`;
+      $("#account-popover")?.classList.add("hidden");
+      $("#switch-choice-modal")?.classList.remove("hidden");
     }));
 
     $$("[data-check-acct]").forEach((btn) => btn.addEventListener("click", async () => {
@@ -1183,6 +1198,50 @@ $("#btn-pop-save-acct")?.addEventListener("click", () => {
 });
 $("#btn-settings-add-acct")?.addEventListener("click", () => {
   addAccountToken($("#settings-add-token").value, $("#settings-add-token"));
+});
+
+async function _refreshViewedDashboard() {
+  await Promise.all([loadOverview(), loadAccounts()]);
+  const activeView = document.querySelector(".view.active")?.id?.replace("view-", "") || "overview";
+  if (activeView !== "overview") switchView(activeView);
+}
+
+$("#btn-modal-cancel")?.addEventListener("click", () => {
+  $("#switch-choice-modal")?.classList.add("hidden");
+  _pendingSwitchAid = "";
+});
+
+$("#btn-modal-view")?.addEventListener("click", async () => {
+  if (!_pendingSwitchAid) return;
+  VIEW_ACCOUNT_ID = _pendingSwitchAid;
+  sessionStorage.setItem("globe_view_account", VIEW_ACCOUNT_ID);
+  $("#switch-choice-modal")?.classList.add("hidden");
+  _pendingSwitchAid = "";
+  toast("Viewing account — active selfbot remains running");
+  await _refreshViewedDashboard();
+});
+
+$("#btn-modal-switch")?.addEventListener("click", async () => {
+  const aid = _pendingSwitchAid;
+  if (!aid) return;
+  $("#switch-choice-modal")?.classList.add("hidden");
+  _pendingSwitchAid = "";
+  VIEW_ACCOUNT_ID = "";
+  sessionStorage.removeItem("globe_view_account");
+  try {
+    await api("/api/v1/accounts/switch", { method: "POST", body: { account_id: aid } });
+    toast("Switching account — restarting Globe...");
+    setTimeout(() => location.reload(), 3200);
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$("#btn-exit-view-mode")?.addEventListener("click", async () => {
+  VIEW_ACCOUNT_ID = "";
+  sessionStorage.removeItem("globe_view_account");
+  toast("Returned to active selfbot account");
+  await _refreshViewedDashboard();
 });
 $("#btn-settings-token-save")?.addEventListener("click", async () => {
   const tok = $("#settings-active-token").value.trim();

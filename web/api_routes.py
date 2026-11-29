@@ -242,11 +242,120 @@ def register_routes(
         resp.del_cookie(COOKIE_NAME, path="/")
         return resp
 
+    # ── View-Account (non-disruptive dashboard inspection) ──────────────────
+    _view_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _get_view_ctx(request: web.Request) -> tuple[str | None, dict[str, Any] | None]:
+        aid = (request.headers.get("X-Globe-View-Account", "") or request.query.get("view_account", "")).strip()
+        if not aid:
+            return None, None
+        active_uid = str(bot.user.id) if getattr(bot, "user", None) else ""
+        if active_uid and aid == active_uid:
+            return None, None
+        tok = auth.get_account_token(aid)
+        if not tok:
+            return None, None
+        meta = next((a for a in auth.list_accounts(active_uid) if a.get("id") == aid), None)
+        return tok, meta or {"id": aid, "username": aid, "global_name": aid, "avatar": ""}
+
+    async def _view_rest(method: str, path: str, view_token: str, **kwargs: Any) -> Any:
+        import httpx as _httpx
+        tools = bot.get_cog("Tools")
+        hdrs = {
+            "Authorization": view_token,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            **kwargs.pop("headers", {}),
+        }
+        url = f"https://discord.com/api/v9{path}"
+        if tools and hasattr(tools, "_get_http_client"):
+            cli = tools._get_http_client()
+            return await cli.request(method, url, headers=hdrs, **kwargs)
+        async with _httpx.AsyncClient(timeout=12.0) as cli:
+            return await cli.request(method, url, headers=hdrs, **kwargs)
+
+    def _serialize_rest_msg(m: dict[str, Any]) -> dict[str, Any]:
+        author = m.get("author") or {}
+        aid = str(author.get("id", ""))
+        av = author.get("avatar")
+        av_url = f"https://cdn.discordapp.com/avatars/{aid}/{av}.png?size=64" if av and aid else ""
+        uname = author.get("username") or "user"
+        disc = author.get("discriminator")
+        full_uname = f"{uname}#{disc}" if disc and disc != "0" else uname
+        ref = m.get("referenced_message")
+        ref_out = None
+        if isinstance(ref, dict):
+            ra = ref.get("author") or {}
+            ref_out = {
+                "id": str(ref.get("id", "")),
+                "author": ra.get("global_name") or ra.get("username") or "user",
+                "content": (ref.get("content") or "")[:90],
+            }
+        atts = [
+            {"filename": a.get("filename", "file"), "url": a.get("url", ""), "size": a.get("size", 0)}
+            for a in (m.get("attachments") or [])
+        ]
+        reacts = []
+        for r in (m.get("reactions") or []):
+            em = r.get("emoji") or {}
+            reacts.append({"emoji": em.get("name") or "", "count": r.get("count", 1), "me": bool(r.get("me"))})
+        return {
+            "id": str(m.get("id", "")),
+            "author": author.get("global_name") or uname,
+            "author_id": aid,
+            "username": full_uname,
+            "avatar": av_url,
+            "content": m.get("content") or "",
+            "timestamp": m.get("timestamp") or "",
+            "edited": bool(m.get("edited_timestamp")),
+            "attachments": atts,
+            "embeds": len(m.get("embeds") or []),
+            "referenced_message": ref_out,
+            "reactions": reacts,
+        }
+
     # ── Overview & Switchboard ────────────────────────────────────────────────
 
     async def get_overview(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
-        return _json(_snapshot_overview(bot, logs_fn))
+        snap = _snapshot_overview(bot, logs_fn)
+        vtok, vmeta = _get_view_ctx(request)
+        if vtok and vmeta:
+            vid = str(vmeta.get("id", ""))
+            now = time.time()
+            cached = _view_cache.get(vid)
+            if cached and (now - cached[0]) < 15.0:
+                vdata = cached[1]
+            else:
+                vdata = {"user": vmeta, "guilds_count": None}
+                try:
+                    ur = await _view_rest("GET", "/users/@me", vtok)
+                    if ur.status_code == 200:
+                        u = ur.json()
+                        uid_v = str(u.get("id", vid))
+                        av = u.get("avatar")
+                        vdata["user"] = {
+                            "id": uid_v,
+                            "username": f"{u.get('username', 'user')}#{u.get('discriminator', '0')}",
+                            "global_name": u.get("global_name") or u.get("username") or vid,
+                            "avatar": f"https://cdn.discordapp.com/avatars/{uid_v}/{av}.png?size=128" if av else "",
+                            "status": "online",
+                        }
+                    gr = await _view_rest("GET", "/users/@me/guilds", vtok)
+                    if gr.status_code == 200:
+                        vdata["guilds_count"] = len(gr.json() or [])
+                except Exception:
+                    pass
+                _view_cache[vid] = (now, vdata)
+            snap["account"] = {**snap.get("account", {}), **vdata["user"]}
+            if vdata["guilds_count"] is not None:
+                snap["runtime"]["guilds_count"] = vdata["guilds_count"]
+            snap["viewing_account"] = {
+                "id": vid,
+                "username": vdata["user"].get("username", ""),
+                "global_name": vdata["user"].get("global_name", ""),
+                "active_bot": str(bot.user) if getattr(bot, "user", None) else "",
+            }
+        return _json(snap)
 
     async def update_toggles(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
@@ -308,6 +417,10 @@ def register_routes(
         auth.authenticate_request(request, require_csrf=True)
         data = await _body(request)
         text = str(data.get("text", "")).strip()
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            r = await _view_rest("PATCH", "/users/@me/settings", vtok, json={"custom_status": {"text": text[:128]} if text else None})
+            return _json({"ok": r.status_code in (200, 204), "state": text[:128] if text else "cleared"})
         status = bot.get_cog("Status")
         if not text:
             await bot.change_presence(activities=[])
@@ -335,6 +448,10 @@ def register_routes(
         st = mapping.get(mode)
         if not st:
             return _json({"error": "Use online, idle, dnd, or invisible"}, status=400)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            r = await _view_rest("PATCH", "/users/@me/settings", vtok, json={"status": mode})
+            return _json({"ok": r.status_code in (200, 204), "status": mode})
         await bot.change_presence(status=st)
         status = bot.get_cog("Status")
         if status:
@@ -985,6 +1102,47 @@ def register_routes(
 
     async def list_guilds(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            gr = await _view_rest("GET", "/users/@me/guilds?with_counts=true", vtok)
+            if gr.status_code != 200:
+                return _json({"error": f"Discord HTTP {gr.status_code}"}, status=gr.status_code)
+            raw_guilds = gr.json() or []
+            sem = asyncio.Semaphore(6)
+
+            async def _fetch_g(g: dict[str, Any]) -> dict[str, Any]:
+                gid = str(g.get("id", ""))
+                icon = g.get("icon")
+                vcs: list[dict[str, Any]] = []
+                tcs: list[dict[str, Any]] = []
+                async with sem:
+                    try:
+                        cr = await _view_rest("GET", f"/guilds/{gid}/channels", vtok)
+                        if cr.status_code == 200:
+                            chs = sorted(cr.json() or [], key=lambda x: x.get("position", 0))
+                            for c in chs:
+                                ctype = c.get("type")
+                                if ctype in (0, 5):
+                                    tcs.append({"id": str(c["id"]), "name": c.get("name", "channel")})
+                                elif ctype in (2, 13):
+                                    vcs.append({"id": str(c["id"]), "name": c.get("name", "voice"), "members": 0})
+                    except Exception:
+                        pass
+                return {
+                    "id": gid,
+                    "name": g.get("name", "Server"),
+                    "icon": f"https://cdn.discordapp.com/icons/{gid}/{icon}.png?size=128" if icon else "",
+                    "member_count": int(g.get("approximate_member_count") or 0),
+                    "roles_count": 0,
+                    "channels_count": len(tcs) + len(vcs),
+                    "locked": False,
+                    "voice_channels": vcs,
+                    "text_channels": tcs,
+                }
+
+            out = await asyncio.gather(*[_fetch_g(g) for g in raw_guilds[:25]])
+            return _json({"guilds": list(out)})
+
         mod = bot.get_cog("Moderation")
         locked = set(getattr(mod, "_lockdown_saved", {}).keys()) if mod else set()
         out = []
@@ -1225,6 +1383,51 @@ def register_routes(
 
     async def list_dms(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            dr = await _view_rest("GET", "/users/@me/channels", vtok)
+            if dr.status_code != 200:
+                return _json({"error": f"Discord HTTP {dr.status_code}"}, status=dr.status_code)
+            items = []
+            for ch in (dr.json() or []):
+                ctype = ch.get("type")
+                if ctype not in (1, 3):
+                    continue
+                is_group = ctype == 3
+                cid = str(ch.get("id", ""))
+                last_sf = ch.get("last_message_id")
+                last_ms = max(_snowflake_ms(int(last_sf)) if str(last_sf or "").isdigit() else 0, _snowflake_ms(int(cid)) if cid.isdigit() else 0)
+                recips = ch.get("recipients") or []
+                if not is_group and recips:
+                    r0 = recips[0]
+                    rid = str(r0.get("id", ""))
+                    uname = r0.get("username") or "user"
+                    label = r0.get("global_name") or uname
+                    av_h = r0.get("avatar")
+                    av = f"https://cdn.discordapp.com/avatars/{rid}/{av_h}.png?size=64" if av_h and rid else ""
+                else:
+                    label = ch.get("name") or f"Group ({len(recips)})"
+                    uname = f"{len(recips)} members"
+                    rid = ""
+                    ic = ch.get("icon")
+                    av = f"https://cdn.discordapp.com/channel-icons/{cid}/{ic}.png?size=64" if ic else ""
+                items.append({
+                    "id": cid,
+                    "recipient": uname,
+                    "global_name": label,
+                    "recipient_id": rid,
+                    "avatar": av,
+                    "is_group": is_group,
+                    "last_message_id": str(last_sf or ""),
+                    "last_ms": last_ms,
+                    "_sf_sort": int(last_sf or 0) if str(last_sf or "").isdigit() else 0,
+                    "preview": "",
+                })
+            items.sort(key=lambda x: (x["last_ms"], x["_sf_sort"], int(x["id"]) if x["id"].isdigit() else 0), reverse=True)
+            for it in items:
+                it.pop("_sf_sort", None)
+            return _json({"dms": items[:80]})
+
         from data.tracker import tracker
         dm_ts = tracker.get_dm_last_activity()
         items = []
@@ -1277,6 +1480,21 @@ def register_routes(
     async def _channel_messages_get(request: web.Request, cid: int) -> web.Response:
         limit = max(5, min(int(request.query.get("limit", "40")), 100))
         before_raw = request.query.get("before", "").strip()
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            qs = f"limit={limit}" + (f"&before={before_raw}" if before_raw.isdigit() else "")
+            mr = await _view_rest("GET", f"/channels/{cid}/messages?{qs}", vtok)
+            if mr.status_code != 200:
+                return _json({"error": f"Discord HTTP {mr.status_code}"}, status=mr.status_code)
+            raw_msgs = mr.json() or []
+            rows = [_serialize_rest_msg(m) for m in reversed(raw_msgs)]
+            return _json({
+                "channel_id": str(cid),
+                "messages": rows,
+                "has_more": len(rows) == limit,
+                "recipients": [],
+            })
+
         ch = await _resolve_channel(cid)
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
@@ -1306,6 +1524,24 @@ def register_routes(
         })
 
     async def _channel_messages_post(request: web.Request, cid: int) -> web.Response:
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            data = await _body(request)
+            content = str(data.get("content", "")).strip()[:2000]
+            reply_to = str(data.get("reply_to", "")).strip()
+            mention_author = bool(data.get("mention_author", True))
+            if not content:
+                return _json({"error": "Message text required"}, status=400)
+            payload: dict[str, Any] = {"content": content}
+            if reply_to.isdigit():
+                payload["message_reference"] = {"message_id": reply_to}
+                if not mention_author:
+                    payload["allowed_mentions"] = {"replied_user": False}
+            sr = await _view_rest("POST", f"/channels/{cid}/messages", vtok, json=payload)
+            if sr.status_code not in (200, 201):
+                return _json({"error": f"Discord HTTP {sr.status_code}"}, status=sr.status_code)
+            return _json({"ok": True, "message": _serialize_rest_msg(sr.json())})
+
         ch = await _resolve_channel(cid)
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
@@ -1546,6 +1782,24 @@ def register_routes(
         qcog = bot.get_cog("Quests")
         if not qcog:
             return _json({"error": "Quests module missing"}, status=503)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            snap = qcog.snapshot()
+            snap["quests"] = []
+            snap["orb_balance"] = 0
+            try:
+                br = await _view_rest("GET", "/users/@me/virtual-currency/balance", vtok)
+                if br.status_code == 200:
+                    snap["orb_balance"] = int((br.json() or {}).get("balance") or 0)
+                qr = await _view_rest("GET", "/quests/@me", vtok)
+                if qr.status_code == 200:
+                    raw_q = (qr.json() or {}).get("quests") or []
+                    parsed = [qcog.parse_quest(q) for q in raw_q]
+                    snap["quests"] = [q for q in parsed if not q["expired"]]
+                    snap["pending_eligible_count"] = sum(1 for q in snap["quests"] if not q["completed"] and q["supported"])
+            except Exception:
+                pass
+            return _json(snap)
         sync = request.query.get("sync", "1") != "0"
         if sync and not qcog._running:
             snap = await qcog.sync_state()
@@ -2691,6 +2945,12 @@ def register_routes(
         content = str(data.get("content", "")).strip()[:2000]
         if not content:
             return _json({"error": "Content required"}, status=400)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            r = await _view_rest("PATCH", f"/channels/{cid}/messages/{mid}", vtok, json={"content": content})
+            if r.status_code != 200:
+                return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
+            return _json({"ok": True, "message": _serialize_rest_msg(r.json())})
         ch = await _resolve_channel(cid)
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
@@ -2702,6 +2962,12 @@ def register_routes(
         auth.authenticate_request(request, require_csrf=True)
         cid = int(request.match_info["cid"])
         mid = int(request.match_info["mid"])
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            r = await _view_rest("DELETE", f"/channels/{cid}/messages/{mid}", vtok)
+            if r.status_code not in (200, 204):
+                return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
+            return _json({"ok": True, "deleted_id": str(mid)})
         ch = await _resolve_channel(cid)
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
@@ -2717,6 +2983,13 @@ def register_routes(
         emoji = str(data.get("emoji", "")).strip()
         if not emoji:
             return _json({"error": "Emoji required"}, status=400)
+        vtok, _ = _get_view_ctx(request)
+        if vtok:
+            from urllib.parse import quote as _urlquote
+            r = await _view_rest("PUT", f"/channels/{cid}/messages/{mid}/reactions/{_urlquote(emoji)}/@me", vtok)
+            if r.status_code not in (200, 204):
+                return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
+            return _json({"ok": True})
         ch = await _resolve_channel(cid)
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
@@ -2746,7 +3019,8 @@ def register_routes(
     async def social_relationships_handler(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
         tools = bot.get_cog("Tools")
-        token_val = getattr(bot.http, "token", "") or ""
+        vtok, _ = _get_view_ctx(request)
+        token_val = vtok or getattr(bot.http, "token", "") or ""
         if request.method == "POST":
             auth.authenticate_request(request, require_csrf=True)
             if not tools or not token_val:
@@ -2774,6 +3048,33 @@ def register_routes(
             return _json({"error": "Unknown relationship action"}, status=400)
 
         friends, incoming, outgoing, blocked = [], [], [], []
+        if vtok:
+            rr = await _view_rest("GET", "/users/@me/relationships", vtok)
+            if rr.status_code == 200:
+                for rel in (rr.json() or []):
+                    u = rel.get("user") or {}
+                    uid = str(u.get("id", ""))
+                    if not uid:
+                        continue
+                    av = u.get("avatar")
+                    item = {
+                        "id": uid,
+                        "username": u.get("username") or "user",
+                        "global_name": u.get("global_name") or u.get("username") or uid,
+                        "avatar": f"https://cdn.discordapp.com/avatars/{uid}/{av}.png?size=64" if av else "",
+                        "status": "offline",
+                    }
+                    rtype = rel.get("type")
+                    if rtype == 1:
+                        friends.append(item)
+                    elif rtype == 3:
+                        incoming.append(item)
+                    elif rtype == 4:
+                        outgoing.append(item)
+                    elif rtype == 2:
+                        blocked.append(item)
+            return _json({"friends": friends, "incoming": incoming, "outgoing": outgoing, "blocked": blocked})
+
         rels = list(getattr(bot, "relationships", []) or [])
         seen_ids: set[str] = set()
         for rel in rels:
