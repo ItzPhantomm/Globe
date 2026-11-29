@@ -1582,10 +1582,23 @@ $("#btn-ai-google-auth")?.addEventListener("click", async () => {
       if (link) { link.href = res.auth_url; link.textContent = res.auth_url; }
       wrap?.classList.remove("hidden");
       window.open(res.auth_url, "globe_google_oauth", "width=520,height=640");
+      return;
     }
-  } catch (err) {
-    toast(err.message);
+  } catch (_) {
+    // OAuth not configured in .env — pre-fill Gemini OpenAI-compatible provider & open Google AI Studio
   }
+  if ($("#ai-prov-name")) $("#ai-prov-name").value = "Google Gemini";
+  if ($("#ai-prov-type")) $("#ai-prov-type").value = "google_oauth";
+  if ($("#ai-prov-url")) $("#ai-prov-url").value = "https://generativelanguage.googleapis.com/v1beta/openai";
+  const mSel = $("#ai-model-select");
+  if (mSel) mSel.innerHTML = `<option value="gemini-2.5-flash">gemini-2.5-flash</option><option value="gemini-2.0-flash">gemini-2.0-flash</option>`;
+  const keyUrl = "https://aistudio.google.com/apikey";
+  const wrap = $("#ai-google-link-wrap");
+  const link = $("#ai-google-link");
+  if (link) { link.href = keyUrl; link.textContent = `Get free Google Gemini key → ${keyUrl} (paste into API Key above & click Save Provider)`; }
+  wrap?.classList.remove("hidden");
+  window.open(keyUrl, "_blank", "noopener");
+  toast("Gemini endpoint pre-filled — paste your free key from Google AI Studio");
 });
 
 window.addEventListener("message", (ev) => {
