@@ -270,8 +270,11 @@ async def run_style_setup(
     samples: list[str] = []
     total_scanned = 0
 
-    # 1. Top 10 most recent DMs (up to 300 msgs each)
-    dms = [ch for ch in (getattr(bot, "private_channels", []) or []) if isinstance(ch, discord.DMChannel)]
+    # 1. Top 10 most recent human DMs (exclude bot DMs, up to 300 msgs each)
+    dms = [
+        ch for ch in (getattr(bot, "private_channels", []) or [])
+        if isinstance(ch, discord.DMChannel) and not getattr(getattr(ch, "recipient", None), "bot", False)
+    ]
     dms.sort(key=lambda c: int(getattr(c, "last_message_id", 0) or 0), reverse=True)
     top_dms = dms[:10]
 
@@ -288,8 +291,10 @@ async def run_style_setup(
                 total_scanned += 1
                 if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
                     continue
+                if getattr(m, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
+                    continue
                 txt = (m.content or "").strip()
-                if not txt:
+                if not txt or txt.startswith(("!", "?", "/", ".", settings.prefix)):
                     continue
                 if m.author.id == my_id:
                     if prev_other:
@@ -368,8 +373,10 @@ async def run_style_setup(
                     total_scanned += 1
                     if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
                         continue
+                    if getattr(m, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
+                        continue
                     txt = (m.content or "").strip()
-                    if not txt:
+                    if not txt or txt.startswith(("!", "?", "/", ".", settings.prefix)):
                         continue
                     if m.author.id == my_id:
                         if prev_other:
