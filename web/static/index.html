@@ -188,7 +188,10 @@
     <!-- Viewing Mode Banner (shown when viewing another account without restarting selfbot) -->
     <div id="view-mode-banner" class="view-mode-banner hidden" role="status">
       <span id="view-mode-text">Viewing another account</span>
-      <button type="button" id="btn-exit-view-mode" class="btn-tonal sm">Return to Active</button>
+      <div class="inline-actions">
+        <button type="button" id="btn-start-live-inst" class="btn-expressive sm hidden">Start Live Instance</button>
+        <button type="button" id="btn-exit-view-mode" class="btn-tonal sm">Return to Active</button>
+      </div>
     </div>
 
     <!-- Slide-out Menu Sidebar for Extra Bot Options -->
@@ -1717,8 +1720,9 @@
       </div>
       <p class="muted" style="margin:0;font-size:0.84rem;">Choose whether to view &amp; control this account from the dashboard without stopping your active selfbot, or switch the selfbot onto it.</p>
       <div class="modal-actions">
-        <button type="button" id="btn-modal-view" class="btn-expressive full-w">View (Keep Selfbot Running)</button>
-        <button type="button" id="btn-modal-switch" class="btn-tonal full-w">Switch &amp; Restart Selfbot</button>
+        <button type="button" id="btn-modal-view-live" class="btn-expressive full-w">View &amp; Control (Live Instance)</button>
+        <button type="button" id="btn-modal-view" class="btn-tonal full-w">View Only (REST, No Bot)</button>
+        <button type="button" id="btn-modal-switch" class="btn-ghost-sm full-w">Switch &amp; Restart Selfbot</button>
         <button type="button" id="btn-modal-cancel" class="btn-ghost-sm full-w">Cancel</button>
       </div>
     </div>

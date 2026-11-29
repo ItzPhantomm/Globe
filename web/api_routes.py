@@ -242,10 +242,22 @@ def register_routes(
         resp.del_cookie(COOKIE_NAME, path="/")
         return resp
 
-    # ── View-Account (non-disruptive dashboard inspection) ──────────────────
+    # ── View-Account & Multi-Instance Pool ──────────────────────────────────
     _view_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    _bot_pool: dict[str, tuple[Any, asyncio.Task]] = {}
+
+    def _active_bot(request: web.Request) -> Any:
+        """Return the live GlobeBot instance for the viewed account if running, else primary bot."""
+        aid = (request.headers.get("X-Globe-View-Account", "") or request.query.get("view_account", "")).strip()
+        if aid and aid in _bot_pool:
+            inst, task = _bot_pool[aid]
+            if not task.done() and not inst.is_closed():
+                return inst
+        return bot
 
     def _get_view_ctx(request: web.Request) -> tuple[str | None, dict[str, Any] | None]:
+        if _active_bot(request) is not bot:
+            return None, None
         aid = (request.headers.get("X-Globe-View-Account", "") or request.query.get("view_account", "")).strip()
         if not aid:
             return None, None
@@ -317,7 +329,18 @@ def register_routes(
 
     async def get_overview(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
-        snap = _snapshot_overview(bot, logs_fn)
+        b = _active_bot(request)
+        snap = _snapshot_overview(b, logs_fn)
+        if b is not bot:
+            u = getattr(b, "user", None)
+            snap["viewing_account"] = {
+                "id": str(u.id) if u else "",
+                "username": str(u) if u else "",
+                "global_name": getattr(u, "global_name", None) or (u.name if u else ""),
+                "active_bot": str(bot.user) if getattr(bot, "user", None) else "",
+                "live_instance": True,
+            }
+            return _json(snap)
         vtok, vmeta = _get_view_ctx(request)
         if vtok and vmeta:
             vid = str(vmeta.get("id", ""))
@@ -359,21 +382,22 @@ def register_routes(
 
     async def update_toggles(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
+        b = _active_bot(request)
         data = await _body(request)
         key = str(data.get("key", ""))
         val = data.get("value")
-        tools = bot.get_cog("Tools")
-        status = bot.get_cog("Status")
+        tools = b.get_cog("Tools")
+        status = b.get_cog("Status")
 
         if key == "no_prefix":
-            bot._no_prefix_enabled = bool(val)
-            bot._no_prefix_until = None
+            b._no_prefix_enabled = bool(val)
+            b._no_prefix_until = None
         elif key == "afk":
-            bot._afk_active = bool(val)
-            if not bot._afk_active:
-                bot._afk_cooldowns.clear()
+            b._afk_active = bool(val)
+            if not b._afk_active:
+                b._afk_cooldowns.clear()
             elif "reason" in data:
-                bot._afk_reason = str(data.get("reason") or "")
+                b._afk_reason = str(data.get("reason") or "")
         elif key == "privacy" and tools:
             tools._privacy_enabled = bool(val)
             tools._privacy_until = None
@@ -389,7 +413,7 @@ def register_routes(
             if status._startup_rpc_enabled:
                 await status.apply_default_rpc()
             else:
-                await bot.change_presence(activities=[])
+                await b.change_presence(activities=[])
         elif key == "startup_custom_status" and status:
             status._custom_status_enabled = bool(val)
             status._save_rpc_flag("startup_custom_status", status._custom_status_enabled)
@@ -421,15 +445,16 @@ def register_routes(
         if vtok:
             r = await _view_rest("PATCH", "/users/@me/settings", vtok, json={"custom_status": {"text": text[:128]} if text else None})
             return _json({"ok": r.status_code in (200, 204), "state": text[:128] if text else "cleared"})
-        status = bot.get_cog("Status")
+        b = _active_bot(request)
+        status = b.get_cog("Status")
         if not text:
-            await bot.change_presence(activities=[])
+            await b.change_presence(activities=[])
             if status:
                 status._custom_status_text = ""
                 status._save_str("custom_status_text", "")
             return _json({"ok": True, "state": "cleared"})
         act = discord.CustomActivity(name="Custom Status", state=text[:128])
-        await bot.change_presence(activities=[act])
+        await b.change_presence(activities=[act])
         if status:
             status._custom_status_text = text[:128]
             status._save_str("custom_status_text", text[:128])
@@ -452,8 +477,9 @@ def register_routes(
         if vtok:
             r = await _view_rest("PATCH", "/users/@me/settings", vtok, json={"status": mode})
             return _json({"ok": r.status_code in (200, 204), "status": mode})
-        await bot.change_presence(status=st)
-        status = bot.get_cog("Status")
+        b = _active_bot(request)
+        await b.change_presence(status=st)
+        status = b.get_cog("Status")
         if status:
             status._online_status = mode
             status._save_str("online_status", mode)
@@ -1143,12 +1169,13 @@ def register_routes(
             out = await asyncio.gather(*[_fetch_g(g) for g in raw_guilds[:25]])
             return _json({"guilds": list(out)})
 
-        mod = bot.get_cog("Moderation")
+        b = _active_bot(request)
+        mod = b.get_cog("Moderation")
         locked = set(getattr(mod, "_lockdown_saved", {}).keys()) if mod else set()
         out = []
-        for g in bot.guilds:
+        for g in b.guilds:
             me = getattr(g, "me", None) or (
-                g.get_member(bot.user.id) if getattr(bot, "user", None) and hasattr(g, "get_member") else None
+                g.get_member(b.user.id) if getattr(b, "user", None) and hasattr(g, "get_member") else None
             )
             def _can_view(ch: Any) -> bool:
                 if me is not None and hasattr(ch, "permissions_for"):
@@ -1429,9 +1456,10 @@ def register_routes(
             return _json({"dms": items[:80]})
 
         from data.tracker import tracker
+        b = _active_bot(request)
         dm_ts = tracker.get_dm_last_activity()
         items = []
-        for ch in getattr(bot, "private_channels", []) or []:
+        for ch in getattr(b, "private_channels", []) or []:
             is_dm = isinstance(ch, discord.DMChannel) and ch.recipient
             is_group = isinstance(ch, discord.GroupChannel)
             if not (is_dm or is_group):
@@ -1468,11 +1496,12 @@ def register_routes(
             it.pop("_sf_sort", None)
         return _json({"dms": items[:80]})
 
-    async def _resolve_channel(cid: int) -> Any:
-        ch = bot.get_channel(cid)
+    async def _resolve_channel(cid: int, target_bot: Any = None) -> Any:
+        tb = target_bot or bot
+        ch = tb.get_channel(cid)
         if not ch:
             try:
-                ch = await bot.fetch_channel(cid)
+                ch = await tb.fetch_channel(cid)
             except Exception:
                 ch = None
         return ch
@@ -1495,7 +1524,7 @@ def register_routes(
                 "recipients": [],
             })
 
-        ch = await _resolve_channel(cid)
+        ch = await _resolve_channel(cid, _active_bot(request))
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
 
@@ -1542,7 +1571,7 @@ def register_routes(
                 return _json({"error": f"Discord HTTP {sr.status_code}"}, status=sr.status_code)
             return _json({"ok": True, "message": _serialize_rest_msg(sr.json())})
 
-        ch = await _resolve_channel(cid)
+        ch = await _resolve_channel(cid, _active_bot(request))
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
 
@@ -1779,7 +1808,8 @@ def register_routes(
 
     async def quests_get(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
-        qcog = bot.get_cog("Quests")
+        b = _active_bot(request)
+        qcog = b.get_cog("Quests")
         if not qcog:
             return _json({"error": "Quests module missing"}, status=503)
         vtok, _ = _get_view_ctx(request)
@@ -1809,7 +1839,8 @@ def register_routes(
 
     async def quests_start(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
-        qcog = bot.get_cog("Quests")
+        b = _active_bot(request)
+        qcog = b.get_cog("Quests")
         if not qcog:
             return _json({"error": "Quests module missing"}, status=503)
         started = await qcog.start_runner(broadcast)
@@ -1819,7 +1850,8 @@ def register_routes(
 
     async def quests_stop(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
-        qcog = bot.get_cog("Quests")
+        b = _active_bot(request)
+        qcog = b.get_cog("Quests")
         if not qcog:
             return _json({"error": "Quests module missing"}, status=503)
         qcog.stop_runner()
@@ -1827,7 +1859,8 @@ def register_routes(
 
     async def quests_config(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
-        qcog = bot.get_cog("Quests")
+        b = _active_bot(request)
+        qcog = b.get_cog("Quests")
         if not qcog:
             return _json({"error": "Quests module missing"}, status=503)
         data = await _body(request)
@@ -2784,7 +2817,61 @@ def register_routes(
         auth.authenticate_request(request)
         _sync_active_account_vault()
         uid = str(bot.user.id) if getattr(bot, "user", None) else ""
-        return _json({"accounts": auth.list_accounts(uid)})
+        rows = auth.list_accounts(uid)
+        for row in rows:
+            rid = str(row.get("id", ""))
+            entry = _bot_pool.get(rid)
+            row["instance_running"] = bool(entry and not entry[1].done() and not entry[0].is_closed())
+        return _json({"accounts": rows})
+
+    async def accounts_instance(request: web.Request) -> web.Response:
+        """Start or stop a secondary live GlobeBot instance for a saved account without restarting primary."""
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        aid = str(data.get("account_id", "")).strip()
+        action = str(data.get("action", "start")).strip().lower()
+        active_uid = str(bot.user.id) if getattr(bot, "user", None) else ""
+        if not aid or aid == active_uid:
+            return _json({"error": "Select a non-primary saved account"}, status=400)
+
+        if action == "stop":
+            entry = _bot_pool.pop(aid, None)
+            if entry:
+                inst, task = entry
+                try:
+                    await inst.close()
+                except Exception:
+                    pass
+                if not task.done():
+                    task.cancel()
+            return _json({"ok": True, "running": False, "account_id": aid})
+
+        existing = _bot_pool.get(aid)
+        if existing and not existing[1].done() and not existing[0].is_closed():
+            return _json({"ok": True, "running": True, "ready": existing[0].is_ready(), "account_id": aid})
+
+        tok = auth.get_account_token(aid)
+        if not tok:
+            return _json({"error": "Account token not found in vault"}, status=404)
+
+        from core.bot import GlobeBot
+        sec = GlobeBot()
+        sec._is_secondary = True  # type: ignore[attr-defined]
+        sec._dashboard_broadcast = broadcast  # type: ignore[attr-defined]
+        task = asyncio.create_task(sec.start(tok, reconnect=True))
+        _bot_pool[aid] = (sec, task)
+
+        for _ in range(16):
+            if sec.is_ready() or task.done():
+                break
+            await asyncio.sleep(0.5)
+
+        if task.done():
+            _bot_pool.pop(aid, None)
+            exc = task.exception() if not task.cancelled() else None
+            return _json({"error": f"Instance failed to start: {exc or 'closed'}"}, status=500)
+
+        return _json({"ok": True, "running": True, "ready": sec.is_ready(), "account_id": aid})
 
     async def accounts_add(request: web.Request) -> web.Response:
         auth.authenticate_request(request, require_csrf=True)
@@ -2951,7 +3038,7 @@ def register_routes(
             if r.status_code != 200:
                 return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
             return _json({"ok": True, "message": _serialize_rest_msg(r.json())})
-        ch = await _resolve_channel(cid)
+        ch = await _resolve_channel(cid, _active_bot(request))
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
         msg = await ch.fetch_message(mid)
@@ -2968,7 +3055,7 @@ def register_routes(
             if r.status_code not in (200, 204):
                 return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
             return _json({"ok": True, "deleted_id": str(mid)})
-        ch = await _resolve_channel(cid)
+        ch = await _resolve_channel(cid, _active_bot(request))
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
         msg = await ch.fetch_message(mid)
@@ -2990,7 +3077,7 @@ def register_routes(
             if r.status_code not in (200, 204):
                 return _json({"error": f"Discord HTTP {r.status_code}"}, status=r.status_code)
             return _json({"ok": True})
-        ch = await _resolve_channel(cid)
+        ch = await _resolve_channel(cid, _active_bot(request))
         if not ch:
             return _json({"error": "Channel not found"}, status=404)
         msg = await ch.fetch_message(mid)
@@ -3018,9 +3105,10 @@ def register_routes(
 
     async def social_relationships_handler(request: web.Request) -> web.Response:
         auth.authenticate_request(request)
-        tools = bot.get_cog("Tools")
+        b = _active_bot(request)
+        tools = b.get_cog("Tools")
         vtok, _ = _get_view_ctx(request)
-        token_val = vtok or getattr(bot.http, "token", "") or ""
+        token_val = vtok or getattr(b.http, "token", "") or ""
         if request.method == "POST":
             auth.authenticate_request(request, require_csrf=True)
             if not tools or not token_val:
@@ -3075,7 +3163,7 @@ def register_routes(
                         blocked.append(item)
             return _json({"friends": friends, "incoming": incoming, "outgoing": outgoing, "blocked": blocked})
 
-        rels = list(getattr(bot, "relationships", []) or [])
+        rels = list(getattr(b, "relationships", []) or [])
         seen_ids: set[str] = set()
         for rel in rels:
             u = getattr(rel, "user", None)
@@ -3277,6 +3365,7 @@ def register_routes(
     r.add_post("/api/v1/accounts", accounts_add)
     r.add_delete("/api/v1/accounts/{id}", accounts_delete)
     r.add_post("/api/v1/accounts/switch", accounts_switch)
+    r.add_post("/api/v1/accounts/instance", accounts_instance)
     r.add_post("/api/v1/settings/token", update_active_token)
 
     r.add_get("/api/v1/overview", get_overview)

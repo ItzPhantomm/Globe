@@ -78,6 +78,10 @@ class GlobeBot(commands.Bot):
             self._start_time = time.monotonic()
             self._start_epoch = time.time()
 
+            if getattr(self, "_is_secondary", False):
+                log_event("ready", f"secondary instance logged in as {self.user} ({self.user.id if self.user else '?'})")
+                return
+
             from ui import print_startup_table, banner
             from auth_handlers import auth
 

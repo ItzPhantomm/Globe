@@ -972,7 +972,11 @@ async function loadOverview() {
   const vBanner = $("#view-mode-banner");
   if (vBanner) {
     if (data.viewing_account) {
-      $("#view-mode-text").textContent = `Viewing ${data.viewing_account.global_name || data.viewing_account.username} (@${data.viewing_account.username}) · Selfbot still running on @${data.viewing_account.active_bot}`;
+      const isLive = !!data.viewing_account.live_instance;
+      $("#view-mode-text").textContent = isLive
+        ? `Live Instance: ${data.viewing_account.global_name || data.viewing_account.username} (@${data.viewing_account.username}) · Primary @${data.viewing_account.active_bot} still running`
+        : `Viewing (REST): ${data.viewing_account.global_name || data.viewing_account.username} (@${data.viewing_account.username}) · Primary @${data.viewing_account.active_bot} running`;
+      $("#btn-start-live-inst")?.classList.toggle("hidden", isLive);
       vBanner.classList.remove("hidden");
     } else {
       vBanner.classList.add("hidden");
@@ -1117,7 +1121,10 @@ async function loadAccounts() {
             </div>
             ${a.active
               ? `<span class="gold-chip mono">Active</span>`
-              : `${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}`}
+              : `<div class="inline-actions">
+                   ${a.instance_running ? `<span class="gold-chip mono">Live</span>` : ""}
+                   ${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}
+                 </div>`}
           </div>`).join("")
         : `<div class="muted">Active session stored. Add another token below.</div>`;
     }
@@ -1138,12 +1145,24 @@ async function loadAccounts() {
               <button type="button" class="btn-ghost-sm" data-check-acct="${esc(a.id)}">Check</button>
               ${a.active
                 ? `<span class="gold-chip mono">Active</span>`
-                : `${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}
+                : `${a.instance_running ? `<button type="button" class="btn-tonal sm" data-stop-inst="${esc(a.id)}">Stop Live</button>` : ""}
+                   ${a.id === VIEW_ACCOUNT_ID ? `<span class="gold-chip mono">Viewing</span>` : `<button type="button" class="btn-expressive sm" data-switch-acct="${esc(a.id)}">Switch</button>`}
                    <button type="button" class="btn-danger-tonal sm" data-rm-acct="${esc(a.id)}">Remove</button>`}
             </div>
           </div>`).join("")
         : `<div class="muted">No saved accounts yet.</div>`;
     }
+
+    $$("[data-stop-inst]").forEach((btn) => btn.addEventListener("click", async () => {
+      const aid = btn.dataset.stopInst;
+      try {
+        await api("/api/v1/accounts/instance", { method: "POST", body: { account_id: aid, action: "stop" } });
+        toast("Stopped secondary instance");
+        await _refreshViewedDashboard();
+      } catch (err) {
+        toast(err.message);
+      }
+    }));
 
     $$("[data-switch-acct]").forEach((btn) => btn.addEventListener("click", () => {
       const aid = btn.dataset.switchAcct;
@@ -1209,6 +1228,45 @@ async function _refreshViewedDashboard() {
 $("#btn-modal-cancel")?.addEventListener("click", () => {
   $("#switch-choice-modal")?.classList.add("hidden");
   _pendingSwitchAid = "";
+});
+
+$("#btn-modal-view-live")?.addEventListener("click", async () => {
+  const aid = _pendingSwitchAid;
+  if (!aid) return;
+  const btn = $("#btn-modal-view-live");
+  btn.disabled = true;
+  btn.textContent = "Starting instance…";
+  try {
+    await api("/api/v1/accounts/instance", { method: "POST", body: { account_id: aid, action: "start" } });
+    VIEW_ACCOUNT_ID = aid;
+    sessionStorage.setItem("globe_view_account", VIEW_ACCOUNT_ID);
+    $("#switch-choice-modal")?.classList.add("hidden");
+    _pendingSwitchAid = "";
+    toast("Live instance active — primary selfbot untouched");
+    await _refreshViewedDashboard();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "View & Control (Live Instance)";
+  }
+});
+
+$("#btn-start-live-inst")?.addEventListener("click", async () => {
+  if (!VIEW_ACCOUNT_ID) return;
+  const btn = $("#btn-start-live-inst");
+  btn.disabled = true;
+  btn.textContent = "Starting…";
+  try {
+    await api("/api/v1/accounts/instance", { method: "POST", body: { account_id: VIEW_ACCOUNT_ID, action: "start" } });
+    toast("Live instance started!");
+    await _refreshViewedDashboard();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start Live Instance";
+  }
 });
 
 $("#btn-modal-view")?.addEventListener("click", async () => {
