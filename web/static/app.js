@@ -1513,6 +1513,28 @@ $("#btn-ai-setup")?.addEventListener("click", async () => {
   }
 });
 
+$("#btn-ai-reanalyze")?.addEventListener("click", async () => {
+  const btn = $("#btn-ai-reanalyze");
+  const logEl = $("#ai-setup-log");
+  if (logEl) logEl.textContent += "\n• Re-analyzing saved scrape from data/scraped_styles/…";
+  btn.disabled = true;
+  try {
+    await api("/api/v1/ai/analyze-saved", {
+      method: "POST",
+      body: {
+        age: $("#ai-age")?.value.trim() || "",
+        choices: $("#ai-choices")?.value.trim() || "",
+        bio: $("#ai-bio")?.value.trim() || "",
+      },
+    });
+    toast("Analyzing saved scrape…");
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $("#btn-ai-test")?.addEventListener("click", async () => {
   const msg = $("#ai-test-in")?.value.trim();
   if (!msg) return toast("Enter a test message");

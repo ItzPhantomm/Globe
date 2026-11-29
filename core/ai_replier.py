@@ -10,6 +10,7 @@ import asyncio
 import json
 import random
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import discord
@@ -17,6 +18,8 @@ import httpx
 
 from config import settings
 from ui import log_info, log_warn
+
+SCRAPED_DIR = Path(__file__).parent.parent / "data" / "scraped_styles"
 
 _DEFAULT_SYSTEM_PROMPT = (
     "You are replying as the Discord user themselves — NOT as an AI assistant. "
@@ -204,18 +207,35 @@ async def ai_chat(
         hdrs["HTTP-Referer"] = "https://globe.local"
         hdrs["X-Title"] = "Globe AI Replier"
 
-    payload = {
+    # Thinking/reasoning models (Gemini 2.5/3/4, o-series, R1) consume max_tokens for internal reasoning
+    # before emitting visible text; ensure enough headroom so content isn't empty.
+    eff_tokens = max(int(max_tokens or 180), 900)
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": max_tokens,
+        "max_tokens": eff_tokens,
         "temperature": temperature,
     }
+    if "generativelanguage.googleapis.com" in base and ("gemini-2.5" in model or "gemini-3" in model or "gemini-4" in model):
+        payload["reasoning_effort"] = "low"
+
     async with httpx.AsyncClient(timeout=45.0) as hc:
         r = await hc.post(f"{base}/chat/completions", headers=hdrs, json=payload)
+        if r.status_code != 200 and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort", None)
+            r = await hc.post(f"{base}/chat/completions", headers=hdrs, json=payload)
         if r.status_code != 200:
             raise ValueError(f"AI HTTP {r.status_code}: {r.text[:180]}")
         data = r.json()
-        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+        msg_obj = (data.get("choices") or [{}])[0].get("message") or {}
+        raw_content = msg_obj.get("content")
+        if isinstance(raw_content, list):
+            text = "".join(
+                str(b.get("text", "")) for b in raw_content if isinstance(b, dict)
+            ).strip()
+        else:
+            text = str(raw_content or "").strip()
+        return text
 
 
 def build_full_system_prompt(cfg: dict[str, Any]) -> str:
@@ -269,46 +289,56 @@ async def run_style_setup(
 
     samples: list[str] = []
     total_scanned = 0
+    lock = asyncio.Lock()
 
-    # 1. Top 10 most recent human DMs (exclude bot DMs, up to 300 msgs each)
+    # 1. Top 10 most recent human DMs (exclude bot DMs, up to 300 msgs each, concurrent)
     dms = [
         ch for ch in (getattr(bot, "private_channels", []) or [])
         if isinstance(ch, discord.DMChannel) and not getattr(getattr(ch, "recipient", None), "bot", False)
     ]
     dms.sort(key=lambda c: int(getattr(c, "last_message_id", 0) or 0), reverse=True)
     top_dms = dms[:10]
+    dm_sem = asyncio.Semaphore(4)
 
-    for idx, dm in enumerate(top_dms, 1):
+    async def _scan_dm(idx: int, dm: discord.DMChannel) -> None:
+        nonlocal total_scanned
         name = getattr(getattr(dm, "recipient", None), "name", str(dm.id))
-        before_cnt = len(samples)
-        prev_other = ""
-        dm_msgs: list[Any] = []
-        try:
-            async for m in dm.history(limit=300, oldest_first=False):
-                dm_msgs.append(m)
-            dm_msgs.reverse()
-            for m in dm_msgs:
-                total_scanned += 1
-                if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
-                    continue
-                if getattr(m, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
-                    continue
-                txt = (m.content or "").strip()
-                if not txt or txt.startswith(("!", "?", "/", ".", settings.prefix)):
-                    continue
-                if m.author.id == my_id:
-                    if prev_other:
-                        samples.append(f"[Them]: {prev_other[:100]} -> [Me]: {txt[:160]}")
-                        prev_other = ""
+        local_samples: list[str] = []
+        local_scanned = 0
+        async with dm_sem:
+            prev_other = ""
+            dm_msgs: list[Any] = []
+            try:
+                async for m in dm.history(limit=300, oldest_first=False):
+                    dm_msgs.append(m)
+                dm_msgs.reverse()
+                for m in dm_msgs:
+                    local_scanned += 1
+                    if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
+                        continue
+                    if getattr(m, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
+                        continue
+                    txt = (m.content or "").strip()
+                    if not txt or txt.startswith(("!", "?", "/", ".", settings.prefix)):
+                        continue
+                    if m.author.id == my_id:
+                        if prev_other:
+                            local_samples.append(f"[Them]: {prev_other[:100]} -> [Me]: {txt[:160]}")
+                            prev_other = ""
+                        else:
+                            local_samples.append(f"[Me]: {txt[:160]}")
                     else:
-                        samples.append(f"[Me]: {txt[:160]}")
-                else:
-                    prev_other = txt
-        except Exception:
-            pass
-        added = len(samples) - before_cnt
-        await _emit(f"DM {idx}/{len(top_dms)} (@{name}): +{added} msgs", len(samples), delta_msgs=added)
-        await asyncio.sleep(0.25)
+                        prev_other = txt
+            except Exception:
+                pass
+        async with lock:
+            samples.extend(local_samples)
+            total_scanned += local_scanned
+            tot_now = len(samples)
+        await _emit(f"DM {idx}/{len(top_dms)} (@{name}): +{len(local_samples)} msgs", tot_now, delta_msgs=len(local_samples))
+
+    if top_dms:
+        await asyncio.gather(*[_scan_dm(i, dm) for i, dm in enumerate(top_dms, 1)])
 
     # 2. Top 3 servers you talk in MOST (ranked by your actual message count via Discord search)
     await _emit("Ranking servers by your message count…", len(samples))
@@ -329,7 +359,7 @@ async def run_style_setup(
             candidate_guilds.append((recent_sf, g, readable))
 
     guild_scores: list[tuple[int, int, discord.Guild, list[discord.TextChannel]]] = []
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(5)
 
     async def _count_my_msgs(recent_sf: int, g: discord.Guild, readable: list[discord.TextChannel]) -> tuple[int, int, discord.Guild, list[discord.TextChannel]]:
         my_count = 0
@@ -345,7 +375,6 @@ async def run_style_setup(
                             my_count = int((sr.json() or {}).get("total_results") or 0)
                 except Exception:
                     pass
-                await asyncio.sleep(0.15)
         return (my_count, recent_sf, g, readable)
 
     if candidate_guilds:
@@ -354,23 +383,48 @@ async def run_style_setup(
 
     top_guilds = guild_scores[:3]
 
-    for idx, (my_cnt, _, g, chs) in enumerate(top_guilds, 1):
-        before_cnt = len(samples)
-        # Sort channels by recent activity and scan up to 300 msgs total per server
+    async def _scan_guild(idx: int, my_cnt: int, g: discord.Guild, chs: list[discord.TextChannel]) -> None:
+        nonlocal total_scanned
         chs.sort(key=lambda c: int(getattr(c, "last_message_id", 0) or 0), reverse=True)
+        # Rank top 6 active channels by YOUR message count so we scrape the channel where you talk most first
+        ch_ranked: list[tuple[int, discord.TextChannel]] = []
+        if tok:
+            async def _rank_ch(ch: discord.TextChannel) -> tuple[int, discord.TextChannel]:
+                cnt = 0
+                async with sem:
+                    try:
+                        async with httpx.AsyncClient(timeout=6.0) as hc:
+                            cr = await hc.get(
+                                f"https://discord.com/api/v9/guilds/{g.id}/messages/search?author_id={my_id}&channel_id={ch.id}",
+                                headers={"Authorization": tok},
+                            )
+                            if cr.status_code == 200:
+                                cnt = int((cr.json() or {}).get("total_results") or 0)
+                    except Exception:
+                        pass
+                return (cnt, ch)
+
+            ch_ranked = list(await asyncio.gather(*[_rank_ch(c) for c in chs[:6]]))
+            ch_ranked.sort(key=lambda x: x[0], reverse=True)
+        else:
+            ch_ranked = [(0, c) for c in chs[:5]]
+
+        local_samples: list[str] = []
+        local_scanned = 0
         g_collected = 0
-        for ch in chs[:5]:
+        best_ch_name = ch_ranked[0][1].name if ch_ranked else "ch"
+        for _, ch in ch_ranked:
             if g_collected >= 300:
                 break
             try:
                 prev_other = ""
                 ch_msgs: list[Any] = []
-                async for m in ch.history(limit=min(120, 300 - g_collected), oldest_first=False):
+                async for m in ch.history(limit=min(150, 300 - g_collected), oldest_first=False):
                     ch_msgs.append(m)
                 ch_msgs.reverse()
                 for m in ch_msgs:
                     g_collected += 1
-                    total_scanned += 1
+                    local_scanned += 1
                     if getattr(m.author, "bot", False) or getattr(m, "webhook_id", None) is not None:
                         continue
                     if getattr(m, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
@@ -380,21 +434,91 @@ async def run_style_setup(
                         continue
                     if m.author.id == my_id:
                         if prev_other:
-                            samples.append(f"[{g.name} Them]: {prev_other[:100]} -> [Me]: {txt[:160]}")
+                            local_samples.append(f"[{g.name} #{ch.name} Them]: {prev_other[:100]} -> [Me]: {txt[:160]}")
                             prev_other = ""
                         else:
-                            samples.append(f"[{g.name} Me]: {txt[:160]}")
+                            local_samples.append(f"[{g.name} #{ch.name} Me]: {txt[:160]}")
                     else:
                         prev_other = txt
             except Exception:
                 pass
-            await asyncio.sleep(0.2)
-        added = len(samples) - before_cnt
-        await _emit(f"Server {idx}/{len(top_guilds)} ({g.name} · {my_cnt} yours): +{added} msgs", len(samples), delta_msgs=added)
+        async with lock:
+            samples.extend(local_samples)
+            total_scanned += local_scanned
+            tot_now = len(samples)
+        await _emit(
+            f"Server {idx}/{len(top_guilds)} ({g.name} · #{best_ch_name} · {my_cnt} yours): +{len(local_samples)} msgs",
+            tot_now,
+            delta_msgs=len(local_samples),
+        )
+
+    if top_guilds:
+        await asyncio.gather(*[_scan_guild(i, mc, g, chs) for i, (mc, _, g, chs) in enumerate(top_guilds, 1)])
+
+    # Persist all scraped samples to data/scraped_styles/ before AI analysis (survives AI spikes)
+    try:
+        SCRAPED_DIR.mkdir(parents=True, exist_ok=True)
+        meta_obj = {
+            "user": str(bot.user),
+            "user_id": str(my_id),
+            "saved_at": int(time.time()),
+            "dms_scanned": len(top_dms),
+            "servers_scanned": [g.name for _, _, g, _ in top_guilds],
+            "total_scanned": total_scanned,
+            "samples_count": len(samples),
+            "samples": samples,
+        }
+        (SCRAPED_DIR / "latest_scrape.json").write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+        (SCRAPED_DIR / "latest_scrape.txt").write_text("\n".join(samples), encoding="utf-8")
+    except Exception as save_exc:
+        log_warn(f"Could not save scraped_styles: {save_exc}")
+
+    return await analyze_saved_scrape(
+        broadcast=broadcast,
+        age=age,
+        choices=choices,
+        bio=bio,
+        samples=samples,
+        total_scanned=total_scanned,
+        dm_count=len(top_dms),
+        guild_count=len(top_guilds),
+    )
+
+
+async def analyze_saved_scrape(
+    broadcast: Callable[[dict[str, Any]], Any] | None = None,
+    age: str = "",
+    choices: str = "",
+    bio: str = "",
+    samples: list[str] | None = None,
+    total_scanned: int = 0,
+    dm_count: int = 0,
+    guild_count: int = 0,
+) -> dict[str, Any]:
+    """Run AI persona analysis on scraped samples (or load from data/scraped_styles/latest_scrape.json)."""
+    async def _emit(stage: str, msgs_collected: int, done: bool = False, **extra: Any) -> None:
+        if broadcast:
+            try:
+                await broadcast({
+                    "type": "job",
+                    "data": {"job": "ai_setup", "stage": stage, "msgs_collected": msgs_collected, "done": done, **extra},
+                })
+            except Exception:
+                pass
+
+    if samples is None:
+        json_path = SCRAPED_DIR / "latest_scrape.json"
+        if not json_path.exists():
+            await _emit("No saved scrape found. Run Setup first.", 0, done=True, error="No saved scrape")
+            return {"error": "No saved scrape found"}
+        loaded = json.loads(json_path.read_text(encoding="utf-8"))
+        samples = loaded.get("samples") or []
+        total_scanned = int(loaded.get("total_scanned") or len(samples))
+        dm_count = int(loaded.get("dms_scanned") or 0)
+        guild_count = len(loaded.get("servers_scanned") or [])
 
     await _emit(f"Analyzing {len(samples)} of your messages with AI…", len(samples))
 
-    # Sample up to 140 diverse lines so we fit cleanly in context
     step = max(1, len(samples) // 140)
     sampled = samples[::step][:140]
     sample_block = "\n".join(sampled) if sampled else "(No message history found — use personal context below.)"
@@ -403,7 +527,7 @@ async def run_style_setup(
         "You are an expert linguistic & persona profiler. Analyze the Discord user's real messages below "
         "and produce a concise, high-precision SYSTEM PROMPT that makes an LLM talk 100% identically to this person.\n\n"
         f"Personal Info Provided:\n- Age: {age or 'unspecified'}\n- Choices/Interests: {choices or 'unspecified'}\n- Extra Bio/Rules: {bio or 'none'}\n\n"
-        f"Real Message Samples (from {len(top_dms)} DMs & {len(top_guilds)} servers):\n{sample_block}\n\n"
+        f"Real Message Samples (from {dm_count} DMs & {guild_count} servers):\n{sample_block}\n\n"
         "Output ONLY the final System Prompt (no preamble, no markdown fences). It MUST capture:\n"
         "1. Exact casing, punctuation, typo/slang habits, and average message length.\n"
         "2. Humor style, sarcasm level, teasing/roasting patterns, and favorite phrases/emojis.\n"
@@ -414,7 +538,7 @@ async def run_style_setup(
     try:
         generated = await ai_chat(
             [{"role": "user", "content": analyzer_prompt}],
-            max_tokens=550,
+            max_tokens=900,
             temperature=0.6,
         )
         cfg = save_ai_config({
@@ -424,13 +548,14 @@ async def run_style_setup(
             "system_prompt": generated or _DEFAULT_SYSTEM_PROMPT,
         })
         await _emit(
-            f"Setup complete · analyzed {len(samples)} msgs ({total_scanned} scanned)",
+            f"Setup complete · analyzed {len(samples)} msgs ({total_scanned} scanned) · saved to data/scraped_styles/",
             len(samples),
             done=True,
             system_prompt=cfg["system_prompt"],
+            has_saved_scrape=True,
         )
         log_info(f"AI Replier style setup finished ({len(samples)} samples from {total_scanned} messages)")
         return {"ok": True, "system_prompt": cfg["system_prompt"], "samples": len(samples), "scanned": total_scanned}
     except Exception as exc:
-        await _emit(f"AI analysis failed: {exc}", len(samples), done=True, error=str(exc))
+        await _emit(f"AI analysis failed (scrape saved! Use Download or Re-Analyze): {exc}", len(samples), done=True, error=str(exc), has_saved_scrape=True)
         return {"error": str(exc)}

@@ -1779,9 +1779,13 @@
               </div>
               <button type="button" id="btn-ai-setup" class="btn-expressive sm">Setup / Clone My Style</button>
             </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <span class="muted" style="font-size:0.78rem;">Live Scan Progress</span>
-              <span id="ai-setup-total" class="gold-chip mono">Total: 0 msgs</span>
+              <div class="inline-actions">
+                <span id="ai-setup-total" class="gold-chip mono">Total: 0 msgs</span>
+                <a id="btn-ai-dl-scrape" href="/api/v1/ai/scrape/download" class="btn-tonal sm" style="text-decoration:none;">Download All</a>
+                <button type="button" id="btn-ai-reanalyze" class="btn-ghost-sm">Re-Analyze Saved</button>
+              </div>
             </div>
             <pre id="ai-setup-log" class="code-out mono" style="max-height:130px;overflow-y:auto;">Ready. Fill Age / Choices below (optional) and click Setup.</pre>
           </div>
@@ -1901,6 +1905,6 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=20261129f"></script>
+  <script src="/static/app.js?v=20261129g"></script>
 </body>
 </html>

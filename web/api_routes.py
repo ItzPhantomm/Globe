@@ -3658,6 +3658,29 @@ def register_routes(
         asyncio.create_task(run_style_setup(b, broadcast, age=age, choices=choices, bio=bio))
         return _json({"ok": True, "started": True})
 
+    async def ai_scrape_download(request: web.Request) -> web.Response:
+        from core.ai_replier import SCRAPED_DIR
+        auth.authenticate_request(request)
+        fmt = request.query.get("format", "txt").lower()
+        target = SCRAPED_DIR / ("latest_scrape.json" if fmt == "json" else "latest_scrape.txt")
+        if not target.exists():
+            return _json({"error": "No scraped file saved yet. Run Setup first."}, status=404)
+        return web.Response(
+            text=target.read_text(encoding="utf-8"),
+            headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+            content_type="application/json" if fmt == "json" else "text/plain",
+        )
+
+    async def ai_analyze_saved(request: web.Request) -> web.Response:
+        from core.ai_replier import analyze_saved_scrape
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        age = str(data.get("age", "")).strip()
+        choices = str(data.get("choices", "")).strip()
+        bio = str(data.get("bio", "")).strip()
+        asyncio.create_task(analyze_saved_scrape(broadcast=broadcast, age=age, choices=choices, bio=bio))
+        return _json({"ok": True, "started": True})
+
     async def ai_test_handler(request: web.Request) -> web.Response:
         from core.ai_replier import ai_chat, build_full_system_prompt, load_ai_config
         auth.authenticate_request(request, require_csrf=True)
@@ -3951,6 +3974,8 @@ def register_routes(
     r.add_get("/api/v1/ai/config", ai_config_handler)
     r.add_post("/api/v1/ai/config", ai_config_handler)
     r.add_post("/api/v1/ai/setup", ai_setup_handler)
+    r.add_get("/api/v1/ai/scrape/download", ai_scrape_download)
+    r.add_post("/api/v1/ai/analyze-saved", ai_analyze_saved)
     r.add_post("/api/v1/ai/test", ai_test_handler)
     r.add_get("/api/v1/ai/providers", ai_providers_handler)
     r.add_post("/api/v1/ai/providers", ai_providers_handler)
