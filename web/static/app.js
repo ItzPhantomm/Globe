@@ -838,6 +838,21 @@ function handleJobProgress(d) {
   } else if (d.job === "clone") {
     if (d.done) toast(d.error ? `Clone error: ${d.error}` : `Cloned ${d.source} → ${d.target} (${d.emojis || 0} emojis)`);
     else if (d.stage) toast(d.stage);
+  } else if (d.job === "ai_setup") {
+    const logEl = $("#ai-setup-log");
+    if (logEl) {
+      logEl.textContent += `\n• ${d.stage || ""} (${d.msgs_collected || 0} msgs)`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    if (d.done) {
+      const btn = $("#btn-ai-setup");
+      if (btn) { btn.disabled = false; btn.textContent = "Setup / Clone My Style"; }
+      if (d.error) toast(`Setup error: ${d.error}`);
+      else {
+        if (d.system_prompt && $("#ai-sys-prompt")) $("#ai-sys-prompt").value = d.system_prompt;
+        toast("AI style setup complete!");
+      }
+    }
   }
 }
 
@@ -916,6 +931,7 @@ const VIEW_TITLES = {
   intel: "Intel & User Lookup",
   servers: "Servers & Voice",
   dms: "DMs & Live Chat",
+  aireply: "AI Replier",
   settings: "Settings & Accounts",
 };
 
@@ -939,6 +955,7 @@ function switchView(name, focusSelector = null) {
   if (name === "intel") loadIntel();
   if (name === "servers") loadGuilds();
   if (name === "dms") loadDMs();
+  if (name === "aireply") loadAIReplierView();
   if (name === "settings") {
     loadAccounts();
     loadSchedules();
@@ -1382,6 +1399,195 @@ $("#btn-mdm-stop")?.addEventListener("click", async () => {
     toast("Stopping Mass DM broadcast…");
   } catch (err) {
     toast(err.message);
+  }
+});
+
+// ── Smart AI Replier, Style Setup, Providers & Google OAuth ──
+let _aiProvsCache = [];
+
+async function loadAIReplierView() {
+  try {
+    const [cfgRes, provRes] = await Promise.all([api("/api/v1/ai/config"), api("/api/v1/ai/providers")]);
+    const c = cfgRes.config || {};
+    _aiProvsCache = provRes.providers || [];
+
+    $("#sw-ai-enabled")?.setAttribute("aria-pressed", String(!!c.enabled));
+    $("#sw-ai-afk")?.setAttribute("aria-pressed", String(!!c.afk_only));
+    if ($("#ai-status-chip")) $("#ai-status-chip").textContent = c.enabled ? (c.afk_only ? "AFK Active" : "Live") : "Off";
+    if ($("#ai-scope")) $("#ai-scope").value = c.scope || "both";
+    if ($("#ai-cooldown")) $("#ai-cooldown").value = c.cooldown_s ?? 45;
+    if ($("#ai-min-d")) $("#ai-min-d").value = c.min_delay ?? 1.8;
+    if ($("#ai-max-d")) $("#ai-max-d").value = c.max_delay ?? 4.5;
+    if ($("#ai-age")) $("#ai-age").value = c.age || "";
+    if ($("#ai-choices")) $("#ai-choices").value = c.choices || "";
+    if ($("#ai-bio")) $("#ai-bio").value = c.bio || "";
+    if ($("#ai-sys-prompt")) $("#ai-sys-prompt").value = c.system_prompt || "";
+    if ($("#ai-ignore")) $("#ai-ignore").value = (c.ignore_ids || []).join(", ");
+
+    const pSel = $("#ai-provider-select");
+    if (pSel) {
+      pSel.innerHTML = _aiProvsCache.map((p) => `<option value="${esc(p.id)}" ${p.id === c.active_provider_id ? "selected" : ""}>${esc(p.name)} (${p.has_key ? p.key_masked : "No Key"})</option>`).join("");
+      _syncSelectedProvFields();
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function _syncSelectedProvFields() {
+  const pid = $("#ai-provider-select")?.value;
+  const p = _aiProvsCache.find((x) => x.id === pid);
+  if (!p) return;
+  if ($("#ai-prov-name")) $("#ai-prov-name").value = p.name || "";
+  if ($("#ai-prov-type")) $("#ai-prov-type").value = p.type || "openai";
+  if ($("#ai-prov-url")) $("#ai-prov-url").value = p.base_url || "";
+  const mSel = $("#ai-model-select");
+  if (mSel && p.model) {
+    mSel.innerHTML = `<option value="${esc(p.model)}">${esc(p.model)}</option>`;
+  }
+}
+
+$("#ai-provider-select")?.addEventListener("change", async () => {
+  _syncSelectedProvFields();
+  await api("/api/v1/ai/config", { method: "POST", body: { active_provider_id: $("#ai-provider-select").value } }).catch(() => {});
+});
+
+$("#sw-ai-enabled")?.addEventListener("click", async () => {
+  const cur = $("#sw-ai-enabled").getAttribute("aria-pressed") === "true";
+  const next = !cur;
+  $("#sw-ai-enabled").setAttribute("aria-pressed", String(next));
+  await api("/api/v1/ai/config", { method: "POST", body: { enabled: next } });
+  if ($("#ai-status-chip")) $("#ai-status-chip").textContent = next ? "Live" : "Off";
+  toast(next ? "AI Auto-Replier enabled" : "AI Auto-Replier disabled");
+});
+
+$("#sw-ai-afk")?.addEventListener("click", async () => {
+  const cur = $("#sw-ai-afk").getAttribute("aria-pressed") === "true";
+  const next = !cur;
+  $("#sw-ai-afk").setAttribute("aria-pressed", String(next));
+  await api("/api/v1/ai/config", { method: "POST", body: { afk_only: next } });
+});
+
+$("#btn-ai-save-cfg")?.addEventListener("click", async () => {
+  try {
+    await api("/api/v1/ai/config", {
+      method: "POST",
+      body: {
+        scope: $("#ai-scope")?.value || "both",
+        cooldown_s: Number($("#ai-cooldown")?.value || 45),
+        min_delay: Number($("#ai-min-d")?.value || 1.8),
+        max_delay: Number($("#ai-max-d")?.value || 4.5),
+        age: $("#ai-age")?.value.trim() || "",
+        choices: $("#ai-choices")?.value.trim() || "",
+        bio: $("#ai-bio")?.value.trim() || "",
+        system_prompt: $("#ai-sys-prompt")?.value.trim() || "",
+        ignore_ids: $("#ai-ignore")?.value.trim() || "",
+      },
+    });
+    toast("AI Replier config saved");
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$("#btn-ai-setup")?.addEventListener("click", async () => {
+  const btn = $("#btn-ai-setup");
+  const logEl = $("#ai-setup-log");
+  if (logEl) logEl.textContent = "Starting style scan (top 10 DMs + top 3 servers, up to 300 msgs each)…";
+  if (btn) { btn.disabled = true; btn.textContent = "Scanning…"; }
+  try {
+    await api("/api/v1/ai/setup", {
+      method: "POST",
+      body: {
+        age: $("#ai-age")?.value.trim() || "",
+        choices: $("#ai-choices")?.value.trim() || "",
+        bio: $("#ai-bio")?.value.trim() || "",
+      },
+    });
+  } catch (err) {
+    toast(err.message);
+    if (btn) { btn.disabled = false; btn.textContent = "Setup / Clone My Style"; }
+  }
+});
+
+$("#btn-ai-test")?.addEventListener("click", async () => {
+  const msg = $("#ai-test-in")?.value.trim();
+  if (!msg) return toast("Enter a test message");
+  const out = $("#ai-test-out");
+  try {
+    const res = await api("/api/v1/ai/test", { method: "POST", body: { message: msg } });
+    if (out) { out.textContent = res.reply || "(empty)"; out.classList.remove("hidden"); }
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$("#btn-ai-fetch-models")?.addEventListener("click", async () => {
+  const btn = $("#btn-ai-fetch-models");
+  btn.disabled = true;
+  btn.textContent = "Loading…";
+  try {
+    const res = await api("/api/v1/ai/models", {
+      method: "POST",
+      body: {
+        id: $("#ai-provider-select")?.value || "",
+        base_url: $("#ai-prov-url")?.value.trim() || "",
+        api_key: $("#ai-prov-key")?.value.trim() || "",
+        type: $("#ai-prov-type")?.value || "openai",
+      },
+    });
+    const mSel = $("#ai-model-select");
+    if (mSel && res.models?.length) {
+      mSel.innerHTML = res.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      toast(`Loaded ${res.models.length} models`);
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Fetch Models";
+  }
+});
+
+$("#btn-ai-save-prov")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/v1/ai/providers", {
+      method: "POST",
+      body: {
+        name: $("#ai-prov-name")?.value.trim() || "Custom",
+        type: $("#ai-prov-type")?.value || "openai",
+        base_url: $("#ai-prov-url")?.value.trim() || "https://openrouter.ai/api/v1",
+        api_key: $("#ai-prov-key")?.value.trim() || "",
+        model: $("#ai-model-select")?.value || "",
+        set_active: true,
+      },
+    });
+    if ($("#ai-prov-key")) $("#ai-prov-key").value = "";
+    toast("Provider saved & activated");
+    await loadAIReplierView();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$("#btn-ai-google-auth")?.addEventListener("click", async () => {
+  const cid = $("#ai-g-cid")?.value.trim();
+  const csec = $("#ai-g-csec")?.value.trim();
+  if (!cid || !csec) return toast("Enter Google OAuth Client ID & Client Secret");
+  try {
+    const res = await api(`/api/v1/ai/google/start?client_id=${encodeURIComponent(cid)}&client_secret=${encodeURIComponent(csec)}`);
+    if (res.auth_url) {
+      window.open(res.auth_url, "globe_google_oauth", "width=520,height=640");
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+window.addEventListener("message", (ev) => {
+  if (ev.data === "globe_google_ok") {
+    toast("Google Account connected for Gemini AI!");
+    loadAIReplierView();
   }
 });
 $("#btn-settings-token-save")?.addEventListener("click", async () => {

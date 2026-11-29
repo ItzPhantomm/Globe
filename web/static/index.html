@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/animejs@3.2.2/lib/anime.min.js" defer></script>
-  <link rel="stylesheet" href="/static/app.css?v=20261129b" />
+  <link rel="stylesheet" href="/static/app.css?v=20261129c" />
 </head>
 <body>
   <div class="ambient-aurora" aria-hidden="true"></div>
@@ -244,6 +244,10 @@
           <button type="button" class="sidebar-link" data-view="dms">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <span>DMs &amp; Live Chat</span>
+          </button>
+          <button type="button" class="sidebar-link" data-view="aireply">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>
+            <span>AI Replier</span>
           </button>
           <button type="button" class="sidebar-link" data-view="intel" data-focus="#osint-target">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -1730,6 +1734,125 @@
           </div>
         </div>
       </section>
+      <!-- View: AI Replier (Style Cloner, Persona, Providers & Google OAuth) -->
+      <section id="view-aireply" class="view">
+        <div class="bento-split">
+          <div class="bento-card m3-hero-card bento-surface stagger-item">
+            <div class="block-head">
+              <div>
+                <h2>Smart AI Auto-Replier</h2>
+                <p class="muted">Replies in your exact style, humor &amp; slang — never sounds like an AI</p>
+              </div>
+              <span id="ai-status-chip" class="gold-chip mono">Off</span>
+            </div>
+            <div class="switch-list">
+              <div class="switch-row">
+                <div class="switch-copy">
+                  <div class="switch-title">Enable AI Auto-Reply</div>
+                  <div class="muted">Automatically reply to incoming DMs / @mentions</div>
+                </div>
+                <button type="button" id="sw-ai-enabled" class="m3-switch" aria-pressed="false"><span class="m3-thumb"></span></button>
+              </div>
+              <div class="switch-row">
+                <div class="switch-copy">
+                  <div class="switch-title">Only when AFK</div>
+                  <div class="muted">Pause AI replies while you are active</div>
+                </div>
+                <button type="button" id="sw-ai-afk" class="m3-switch" aria-pressed="false"><span class="m3-thumb"></span></button>
+              </div>
+            </div>
+            <div class="inline-form" style="margin-top:8px;">
+              <select id="ai-scope" title="Reply scope">
+                <option value="both">DMs &amp; Mentions</option>
+                <option value="dm">DMs Only</option>
+                <option value="mentions">Mentions Only</option>
+              </select>
+              <input id="ai-cooldown" type="number" value="45" min="5" max="3600" title="Cooldown (sec)" style="max-width:95px;" />
+              <input id="ai-min-d" type="number" value="1.8" min="0.5" max="20" step="0.5" title="Min delay (s)" style="max-width:85px;" />
+              <input id="ai-max-d" type="number" value="4.5" min="0.5" max="30" step="0.5" title="Max delay (s)" style="max-width:85px;" />
+            </div>
+            <div class="divider"></div>
+            <div class="block-head">
+              <div>
+                <h3>Style Clone Setup</h3>
+                <p class="muted">Scans top 10 recent DMs + top 3 servers (up to 300 msgs each) and builds your exact persona</p>
+              </div>
+              <button type="button" id="btn-ai-setup" class="btn-expressive sm">Setup / Clone My Style</button>
+            </div>
+            <pre id="ai-setup-log" class="code-out mono" style="max-height:130px;overflow-y:auto;">Ready. Fill Age / Choices below (optional) and click Setup.</pre>
+          </div>
+
+          <div class="bento-card bento-surface stagger-item">
+            <div class="block-head">
+              <div>
+                <h2>Persona, Context &amp; Test</h2>
+                <p class="muted">Your personal info, sarcasm/humor rules, and live test chat</p>
+              </div>
+              <button type="button" id="btn-ai-save-cfg" class="btn-expressive sm">Save Config</button>
+            </div>
+            <div class="stack-form">
+              <div class="inline-form">
+                <input id="ai-age" type="text" placeholder="Your age (e.g. 19)" style="max-width:140px;" />
+                <input id="ai-choices" type="text" placeholder="Choices / likes (e.g. val, anime, music, night owl)" />
+              </div>
+              <input id="ai-bio" type="text" placeholder="Extra personal info, boundaries, inside jokes..." />
+              <div class="field">
+                <label for="ai-sys-prompt">System Prompt (auto-built by Setup or edit manually)</label>
+                <textarea id="ai-sys-prompt" rows="5" placeholder="Persona &amp; talking style prompt..."></textarea>
+              </div>
+              <input id="ai-ignore" type="text" placeholder="Ignore User/Channel/Guild IDs (comma separated)" class="mono" />
+              <div class="divider"></div>
+              <div class="inline-form">
+                <input id="ai-test-in" type="text" placeholder="Test what it replies (e.g. yo wyd)" />
+                <button type="button" id="btn-ai-test" class="btn-tonal sm">Test Reply</button>
+              </div>
+              <div id="ai-test-out" class="muted mono hidden" style="padding:8px 10px;border-radius:10px;background:var(--bg-high);"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-card bento-surface stagger-item" style="margin-top:1rem;">
+          <div class="block-head">
+            <div>
+              <h2>AI Providers, Models &amp; Google Auth</h2>
+              <p class="muted">Add any OpenAI-compatible API, select models from dropdown, or sign in with Google</p>
+            </div>
+          </div>
+          <div class="stack-form">
+            <div class="inline-form">
+              <select id="ai-provider-select"></select>
+              <select id="ai-model-select"></select>
+              <button type="button" id="btn-ai-fetch-models" class="btn-tonal sm">Fetch Models</button>
+            </div>
+            <div class="divider"></div>
+            <div class="inline-form">
+              <input id="ai-prov-name" type="text" placeholder="Provider Name (e.g. OpenRouter / Groq / Custom)" />
+              <select id="ai-prov-type" style="max-width:160px;">
+                <option value="openrouter">OpenRouter</option>
+                <option value="openai">OpenAI-Compatible</option>
+                <option value="google_oauth">Google Gemini</option>
+              </select>
+            </div>
+            <div class="inline-form">
+              <input id="ai-prov-url" type="text" placeholder="Endpoint URL (e.g. https://openrouter.ai/api/v1)" class="mono" />
+              <input id="ai-prov-key" type="password" placeholder="API Key (sk-...)" class="mono" />
+              <button type="button" id="btn-ai-save-prov" class="btn-expressive sm">Save Provider</button>
+            </div>
+            <div class="divider"></div>
+            <div class="block-head">
+              <div>
+                <h3>Sign in with Google Account (OAuth 2.0 for Gemini)</h3>
+                <p class="muted">Use your own Google Cloud OAuth Client ID &amp; Secret to auth Gemini with your Google account</p>
+              </div>
+              <button type="button" id="btn-ai-google-auth" class="btn-expressive sm">Sign in with Google</button>
+            </div>
+            <div class="inline-form">
+              <input id="ai-g-cid" type="text" placeholder="Google OAuth Client ID" class="mono" />
+              <input id="ai-g-csec" type="password" placeholder="Google OAuth Client Secret" class="mono" />
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- 4-Button Elevated Liquid Glass Bottom Dock (Last Button Always Settings) -->
@@ -1775,6 +1898,6 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=20261129b"></script>
+  <script src="/static/app.js?v=20261129c"></script>
 </body>
 </html>

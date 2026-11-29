@@ -51,6 +51,7 @@ class GlobeBot(commands.Bot):
         self._afk_reason: str = ""
         self._afk_cooldowns: dict[tuple[int, int], float] = {}
         self._afk_pings: list[dict] = []
+        self._ai_cooldowns: dict[tuple[int, int], float] = {}
         # No-prefix state
         self._no_prefix_enabled: bool = False
         self._no_prefix_until: float | None = None  # None = indefinite or monotonic timestamp
@@ -269,6 +270,10 @@ class GlobeBot(commands.Bot):
                     except Exception:
                         pass
 
+        # Smart AI Auto-Replier (DM / @mention)
+        if self.user and message.author.id != self.user.id and not getattr(message.author, "bot", False):
+            asyncio.create_task(self._maybe_ai_reply(message))
+
         # No-prefix handling for selfbot account
         if (
             self._no_prefix_enabled
@@ -294,6 +299,75 @@ class GlobeBot(commands.Bot):
         await self.process_commands(message)
 
     # ── Utilities ──────────────────────────────────────────────────────────────
+
+    async def _maybe_ai_reply(self, message: discord.Message) -> None:
+        try:
+            from core.ai_replier import ai_chat, build_full_system_prompt, load_ai_config
+            import random as _rand
+            import time as _time
+
+            cfg = load_ai_config()
+            if not cfg.get("enabled"):
+                return
+            if cfg.get("afk_only") and not self._afk_active:
+                return
+
+            is_dm = message.guild is None
+            is_mention = message.guild is not None and (
+                self.user in message.mentions
+                or (message.reference and getattr(message.reference.resolved, "author", None) == self.user)
+            )
+            scope = cfg.get("scope", "both")
+            if scope == "dm" and not is_dm:
+                return
+            if scope == "mentions" and not is_mention:
+                return
+            if not (is_dm or is_mention):
+                return
+
+            ignore = set(str(x) for x in (cfg.get("ignore_ids") or []))
+            if str(message.author.id) in ignore or str(message.channel.id) in ignore:
+                return
+            if message.guild and str(message.guild.id) in ignore:
+                return
+
+            now_m = _time.monotonic()
+            cd_key = (message.channel.id, message.author.id)
+            if now_m - self._ai_cooldowns.get(cd_key, 0.0) < float(cfg.get("cooldown_s", 45)):
+                return
+            self._ai_cooldowns[cd_key] = now_m
+
+            history_msgs: list[dict[str, str]] = [{"role": "system", "content": build_full_system_prompt(cfg)}]
+            recent: list[discord.Message] = []
+            try:
+                async for hm in message.channel.history(limit=8, oldest_first=False):
+                    recent.append(hm)
+                recent.reverse()
+            except Exception:
+                recent = [message]
+
+            for hm in recent:
+                txt = (hm.content or "").strip()
+                if not txt:
+                    continue
+                role = "assistant" if (self.user and hm.author.id == self.user.id) else "user"
+                prefix = "" if role == "assistant" else f"{hm.author.display_name}: "
+                history_msgs.append({"role": role, "content": f"{prefix}{txt[:400]}"})
+
+            if len(history_msgs) <= 1:
+                return
+
+            async with message.channel.typing():
+                await asyncio.sleep(_rand.uniform(float(cfg.get("min_delay", 1.8)), float(cfg.get("max_delay", 4.5))))
+                reply_txt = await ai_chat(history_msgs, max_tokens=int(cfg.get("max_tokens", 120)))
+
+            if reply_txt:
+                if is_dm:
+                    await message.channel.send(reply_txt[:1900])
+                else:
+                    await message.reply(reply_txt[:1900], mention_author=False)
+        except Exception:
+            pass
 
     @property
     def uptime_seconds(self) -> float:

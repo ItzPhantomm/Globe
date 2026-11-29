@@ -3636,6 +3636,195 @@ def register_routes(
             tools._save_state()
         return _json({"ignored_guilds": [str(g) for g in sorted(tools._sniper_ignored_guilds)]})
 
+    # ── Smart AI Auto-Replier, Style Setup & Providers ────────────────────────
+
+    async def ai_config_handler(request: web.Request) -> web.Response:
+        from core.ai_replier import load_ai_config, save_ai_config
+        auth.authenticate_request(request)
+        if request.method == "POST":
+            auth.authenticate_request(request, require_csrf=True)
+            data = await _body(request)
+            return _json({"ok": True, "config": save_ai_config(data)})
+        return _json({"config": load_ai_config()})
+
+    async def ai_setup_handler(request: web.Request) -> web.Response:
+        from core.ai_replier import run_style_setup
+        auth.authenticate_request(request, require_csrf=True)
+        b = _active_bot(request)
+        data = await _body(request)
+        age = str(data.get("age", "")).strip()
+        choices = str(data.get("choices", "")).strip()
+        bio = str(data.get("bio", "")).strip()
+        asyncio.create_task(run_style_setup(b, broadcast, age=age, choices=choices, bio=bio))
+        return _json({"ok": True, "started": True})
+
+    async def ai_test_handler(request: web.Request) -> web.Response:
+        from core.ai_replier import ai_chat, build_full_system_prompt, load_ai_config
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        prompt = str(data.get("message", "")).strip()[:500]
+        if not prompt:
+            return _json({"error": "Test message required"}, status=400)
+        cfg = load_ai_config()
+        try:
+            reply = await ai_chat(
+                [
+                    {"role": "system", "content": build_full_system_prompt(cfg)},
+                    {"role": "user", "content": f"Friend: {prompt}"},
+                ],
+                max_tokens=int(cfg.get("max_tokens", 120)),
+            )
+            return _json({"ok": True, "reply": reply})
+        except Exception as exc:
+            return _json({"error": str(exc)}, status=400)
+
+    async def ai_providers_handler(request: web.Request) -> web.Response:
+        from core.ai_replier import load_providers, save_providers, save_ai_config
+        auth.authenticate_request(request)
+        provs = load_providers()
+
+        if request.method == "DELETE":
+            auth.authenticate_request(request, require_csrf=True)
+            pid = str(request.match_info.get("id", "")).strip()
+            kept = [p for p in provs if p.get("id") != pid]
+            if not kept:
+                return _json({"error": "Cannot delete last provider"}, status=400)
+            save_providers(kept)
+            return _json({"ok": True, "providers": _mask_provs(kept)})
+
+        if request.method == "POST":
+            auth.authenticate_request(request, require_csrf=True)
+            data = await _body(request)
+            pid = str(data.get("id") or data.get("name", "custom")).lower().strip().replace(" ", "_")[:32]
+            name = str(data.get("name") or pid).strip()[:40]
+            ptype = str(data.get("type", "openai")).strip()
+            base_url = str(data.get("base_url") or "https://openrouter.ai/api/v1").strip()
+            api_key = str(data.get("api_key", "")).strip()
+            model = str(data.get("model", "")).strip()
+
+            existing = next((p for p in provs if p.get("id") == pid), None)
+            final_key = api_key if api_key else (existing.get("api_key", "") if existing else "")
+            entry = {
+                **(existing or {}),
+                "id": pid,
+                "name": name,
+                "type": ptype,
+                "base_url": base_url,
+                "api_key": final_key,
+                "model": model or (existing.get("model", "") if existing else ""),
+            }
+            new_provs = [p for p in provs if p.get("id") != pid]
+            new_provs.append(entry)
+            save_providers(new_provs)
+            if data.get("set_active", True):
+                save_ai_config({"active_provider_id": pid})
+            return _json({"ok": True, "id": pid, "providers": _mask_provs(new_provs)})
+
+        return _json({"providers": _mask_provs(provs)})
+
+    def _mask_provs(provs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for p in provs:
+            k = str(p.get("api_key", ""))
+            masked = (k[:6] + "••••" + k[-4:]) if len(k) > 12 else ("Configured" if k else "")
+            out.append({
+                "id": p.get("id", ""),
+                "name": p.get("name", ""),
+                "type": p.get("type", "openai"),
+                "base_url": p.get("base_url", ""),
+                "model": p.get("model", ""),
+                "has_key": bool(k),
+                "key_masked": masked,
+            })
+        return out
+
+    async def ai_models_handler(request: web.Request) -> web.Response:
+        from core.ai_replier import fetch_provider_models, load_providers
+        auth.authenticate_request(request, require_csrf=True)
+        data = await _body(request)
+        pid = str(data.get("id", "")).strip()
+        provs = load_providers()
+        existing = next((p for p in provs if p.get("id") == pid), None)
+        base_url = str(data.get("base_url") or (existing or {}).get("base_url") or "https://openrouter.ai/api/v1").strip()
+        api_key = str(data.get("api_key") or (existing or {}).get("api_key") or "").strip()
+        ptype = str(data.get("type") or (existing or {}).get("type") or "openai").strip()
+        try:
+            models = await fetch_provider_models(base_url, api_key, ptype)
+            return _json({"ok": True, "models": models[:200]})
+        except Exception as exc:
+            return _json({"error": str(exc)}, status=400)
+
+    _google_oauth_pending: dict[str, dict[str, str]] = {}
+
+    async def ai_google_start(request: web.Request) -> web.Response:
+        from urllib.parse import urlencode
+        import secrets as _secrets
+        auth.authenticate_request(request)
+        cid = request.query.get("client_id", "").strip()
+        csec = request.query.get("client_secret", "").strip()
+        if not cid or not csec:
+            return _json({"error": "Google OAuth Client ID and Client Secret required"}, status=400)
+        state = _secrets.token_urlsafe(16)
+        proto = request.headers.get("X-Forwarded-Proto", request.scheme)
+        host = request.headers.get("Host", f"{settings.dashboard_host}:{settings.dashboard_port}")
+        redirect_uri = f"{proto}://{host}/api/v1/ai/google/callback"
+        _google_oauth_pending[state] = {"client_id": cid, "client_secret": csec, "redirect_uri": redirect_uri}
+        qs = urlencode({
+            "client_id": cid,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/cloud-platform openid email",
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": state,
+        })
+        return _json({"ok": True, "auth_url": f"https://accounts.google.com/o/oauth2/v2/auth?{qs}"})
+
+    async def ai_google_callback(request: web.Request) -> web.Response:
+        import httpx as _httpx
+        from core.ai_replier import load_providers, save_providers, save_ai_config
+        code = request.query.get("code", "").strip()
+        state = request.query.get("state", "").strip()
+        pending = _google_oauth_pending.pop(state, None)
+        if not code or not pending:
+            return web.Response(text="Google OAuth failed or expired. Close this tab and retry.", status=400)
+        try:
+            async with _httpx.AsyncClient(timeout=15.0) as hc:
+                r = await hc.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "code": code,
+                        "client_id": pending["client_id"],
+                        "client_secret": pending["client_secret"],
+                        "redirect_uri": pending["redirect_uri"],
+                        "grant_type": "authorization_code",
+                    },
+                )
+            d = r.json()
+            if r.status_code != 200 or not d.get("access_token"):
+                return web.Response(text=f"Google token exchange failed: {d}", status=400)
+            provs = [p for p in load_providers() if p.get("id") != "google_oauth"]
+            provs.append({
+                "id": "google_oauth",
+                "name": "Google Account (Gemini)",
+                "type": "google_oauth",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "api_key": d["access_token"],
+                "refresh_token": d.get("refresh_token", ""),
+                "client_id": pending["client_id"],
+                "client_secret": pending["client_secret"],
+                "expires_at": time.time() + int(d.get("expires_in", 3600)),
+                "model": "gemini-2.5-flash",
+            })
+            save_providers(provs)
+            save_ai_config({"active_provider_id": "google_oauth"})
+            return web.Response(
+                text="<script>window.opener?.postMessage('globe_google_ok','*');window.close();</script>Google Account connected! You can close this tab.",
+                content_type="text/html",
+            )
+        except Exception as exc:
+            return web.Response(text=f"OAuth error: {exc}", status=500)
+
     # Register Routes
     r = app.router
     r.add_get("/api/v1/auth/me", auth_me)
@@ -3756,3 +3945,13 @@ def register_routes(
     r.add_post("/api/v1/system", system_action)
     r.add_post("/api/v1/system/exec", system_exec)
     r.add_post("/api/v1/auth/token-from-creds", token_from_creds)
+    r.add_get("/api/v1/ai/config", ai_config_handler)
+    r.add_post("/api/v1/ai/config", ai_config_handler)
+    r.add_post("/api/v1/ai/setup", ai_setup_handler)
+    r.add_post("/api/v1/ai/test", ai_test_handler)
+    r.add_get("/api/v1/ai/providers", ai_providers_handler)
+    r.add_post("/api/v1/ai/providers", ai_providers_handler)
+    r.add_delete("/api/v1/ai/providers/{id}", ai_providers_handler)
+    r.add_post("/api/v1/ai/models", ai_models_handler)
+    r.add_get("/api/v1/ai/google/start", ai_google_start)
+    r.add_get("/api/v1/ai/google/callback", ai_google_callback)
