@@ -1,8 +1,7 @@
 // @description Pulls a fresh Discord token using your own device IP (with 2FA/backup code support) and copies it to clipboard
-// @version 1.0.1
+// @version 1.0.2
 // @author Globe
 // @permissions discord http
-// @enabled true
 
 const MOBILE_PROPS = {
   os: "Android",

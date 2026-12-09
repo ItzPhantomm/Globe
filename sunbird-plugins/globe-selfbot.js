@@ -1,8 +1,7 @@
 // @description Globe Selfbot inside Sunbird — connects directly to your active Discord session (no token or login needed). Just install and click Run.
-// @version 1.0.1
+// @version 1.0.2
 // @author Globe
 // @permissions discord gateway http messages
-// @enabled true
 
 let running = false;
 let myUserId = "";
@@ -107,16 +106,19 @@ async function delMsg(channelId, messageId) {
 }
 
 // Track deleted messages for g.snipe
-phoenix.on(phoenix.gateway.messageDelete, (ev) => {
-  if (!running || !ev || !ev.channel_id) return;
-  const cached = deletedCache.get(ev.channel_id);
-  if (cached && cached.id === ev.id) {
-    deletedCache.set(`last:${ev.channel_id}`, cached);
-  }
-});
+if (phoenix.gateway && phoenix.gateway.messageDelete) {
+  phoenix.on(phoenix.gateway.messageDelete, (ev) => {
+    if (!running || !ev || !ev.channel_id) return;
+    const cached = deletedCache.get(ev.channel_id);
+    if (cached && cached.id === ev.id) {
+      deletedCache.set(`last:${ev.channel_id}`, cached);
+    }
+  });
+}
 
 // Listen to live messages
-phoenix.on(phoenix.gateway.messageCreate, async (msg) => {
+if (phoenix.gateway && phoenix.gateway.messageCreate) {
+  phoenix.on(phoenix.gateway.messageCreate, async (msg) => {
   if (!msg || !msg.channel_id || !msg.id) return;
 
   // Keep lightweight ring cache for g.snipe
@@ -204,7 +206,8 @@ phoenix.on(phoenix.gateway.messageCreate, async (msg) => {
       `\`${prefix}ping\` · \`${prefix}say\` · \`${prefix}mock\` · \`${prefix}reverse\` · \`${prefix}clap\` · \`${prefix}snipe\` · \`${prefix}afk\` · \`${prefix}unafk\` · \`${prefix}quests\``
     );
   }
-});
+  });
+}
 
 // Direct Orb Quest Completer using Sunbird's own authenticated session
 async function runQuests() {
