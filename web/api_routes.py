@@ -2421,6 +2421,7 @@ def register_routes(
         password = str(data.get("password", "")).strip()
         totp_code = str(data.get("totp_code", "")).strip()
         ticket = str(data.get("ticket", "")).strip()
+        mfa_mode = str(data.get("mfa_mode", "totp")).strip().lower()
 
         if not login_id or not password:
             if not (totp_code and ticket):
@@ -2593,27 +2594,28 @@ def register_routes(
                 return resp.status_code, resp.json()
 
         try:
-            # Phase 2: MFA code submission
+            # Phase 2: MFA code submission (TOTP / Backup / SMS)
             if totp_code and ticket:
-                clean_code = totp_code.replace(" ", "").replace("-", "")
+                clean_code = totp_code.replace(" ", "").replace("-", "").strip()
+                mfa_payload = {"code": clean_code, "ticket": ticket, "login_source": None, "gift_code_sku_id": None}
+                endpoints = (
+                    ["https://discord.com/api/v9/auth/mfa/backup", "https://discord.com/api/v9/auth/mfa/totp"]
+                    if (mfa_mode == "backup" or (len(clean_code) == 8 and not clean_code.isdigit()))
+                    else ["https://discord.com/api/v9/auth/mfa/totp", "https://discord.com/api/v9/auth/mfa/sms"]
+                )
+                if len(clean_code) == 8 and "https://discord.com/api/v9/auth/mfa/backup" not in endpoints:
+                    endpoints.append("https://discord.com/api/v9/auth/mfa/backup")
+
+                last_err = "Invalid 2FA code."
                 async with _httpx.AsyncClient(headers=discord_headers, timeout=12.0) as client:
-                    mfa_resp = await client.post(
-                        "https://discord.com/api/v9/auth/mfa/totp",
-                        json={"code": clean_code, "ticket": ticket, "login_source": None},
-                    )
-                    mfa_data = mfa_resp.json()
-                if mfa_resp.status_code == 200 and "token" in mfa_data:
-                    return _json({"ok": True, "token": mfa_data["token"]})
-                async with _httpx.AsyncClient(headers=discord_headers, timeout=12.0) as client:
-                    sms_resp = await client.post(
-                        "https://discord.com/api/v9/auth/mfa/sms",
-                        json={"code": clean_code, "ticket": ticket, "login_source": None},
-                    )
-                    sms_data = sms_resp.json()
-                if sms_resp.status_code == 200 and "token" in sms_data:
-                    return _json({"ok": True, "token": sms_data["token"]})
-                err = mfa_data.get("message", "Invalid 2FA code.")
-                return _json({"error": f"2FA failed: {err}"}, status=401)
+                    for ep in endpoints:
+                        mfa_resp = await client.post(ep, json=mfa_payload)
+                        mfa_data = mfa_resp.json()
+                        if mfa_resp.status_code == 200 and "token" in mfa_data:
+                            return _json({"ok": True, "token": mfa_data["token"]})
+                        if mfa_data.get("message"):
+                            last_err = mfa_data["message"]
+                return _json({"error": f"2FA failed: {last_err}"}, status=401)
 
             # Phase 1: Initial login (with automatic captcha retry)
             base_payload: dict[str, Any] = {

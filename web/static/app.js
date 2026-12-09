@@ -609,6 +609,24 @@ $("#btn-logout")?.addEventListener("click", async () => {
 
 // ── Get Your Token flow ───────────────────────────────────
 let _gtTicket = "";
+let _gtMfaMode = "totp";
+
+$("#gt-mfa-backup-toggle")?.addEventListener("click", () => {
+  _gtMfaMode = _gtMfaMode === "totp" ? "backup" : "totp";
+  const lbl = $("#gt-totp-label");
+  const inp = $("#gt-totp");
+  const btn = $("#gt-mfa-backup-toggle");
+  if (_gtMfaMode === "backup") {
+    if (lbl) lbl.textContent = "Discord Backup Code";
+    if (inp) { inp.placeholder = "8-char backup code (e.g. abcd-efgh)"; inp.inputMode = "text"; inp.value = ""; }
+    if (btn) btn.textContent = "Use authenticator code instead?";
+  } else {
+    if (lbl) lbl.textContent = "2FA / Authenticator Code";
+    if (inp) { inp.placeholder = "6-digit code"; inp.inputMode = "numeric"; inp.value = ""; }
+    if (btn) btn.textContent = "Use backup code instead?";
+  }
+  inp?.focus();
+});
 
 $("#get-token-toggle")?.addEventListener("click", () => {
   const panel = $("#get-token-panel");
@@ -667,7 +685,7 @@ $("#gt-mfa-submit")?.addEventListener("click", async () => {
     const res = await fetch("/api/v1/auth/token-from-creds", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ totp_code: code, ticket: _gtTicket, login: "_mfa_", password: "_mfa_" }),
+      body: JSON.stringify({ totp_code: code, ticket: _gtTicket, mfa_mode: _gtMfaMode, login: "_mfa_", password: "_mfa_" }),
     });
     const data = await res.json();
     if (data.error) { errEl.textContent = data.error; errEl.classList.remove("hidden"); return; }

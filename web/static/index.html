@@ -96,11 +96,14 @@
           <!-- 2FA panel (shown only when MFA required) -->
           <div id="gt-mfa-panel" class="hidden" style="display:flex;flex-direction:column;gap:10px;margin-top:4px;">
             <div class="field">
-              <label for="gt-totp">2FA / Authenticator Code</label>
-              <input id="gt-totp" type="text" placeholder="6-digit code" maxlength="10" autocomplete="one-time-code" inputmode="numeric" />
+              <label id="gt-totp-label" for="gt-totp">2FA / Authenticator Code</label>
+              <input id="gt-totp" type="text" placeholder="6-digit code" maxlength="12" autocomplete="one-time-code" inputmode="numeric" />
             </div>
             <button type="button" id="gt-mfa-submit" class="btn-expressive full-w">
               <span>Verify 2FA</span>
+            </button>
+            <button type="button" id="gt-mfa-backup-toggle" class="btn-ghost-sm" style="align-self:center;font-size:0.78rem;">
+              Use backup code instead?
             </button>
           </div>
 
@@ -1905,6 +1908,6 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=20261129g"></script>
+  <script src="/static/app.js?v=20261209a"></script>
 </body>
 </html>
