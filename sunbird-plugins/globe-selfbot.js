@@ -1,8 +1,7 @@
 // @description Globe Selfbot inside Sunbird — connects directly to your active Discord session (no token or login needed). Just install and click Run.
-// @version 1.0.0
+// @version 1.0.1
 // @author Globe
-// @permissions discord, gateway, http, messages
-// @platform android, ios, windows, linux, macos
+// @permissions discord gateway http messages
 // @enabled true
 
 let running = false;
