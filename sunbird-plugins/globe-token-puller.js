@@ -1,5 +1,5 @@
 // @description Pulls a fresh Discord token using your own device IP (with 2FA/backup code support) and copies it to clipboard
-// @version 1.0.2
+// @version 1.0.3
 // @author Globe
 // @permissions discord http
 
@@ -50,19 +50,25 @@ let pendingTicket = "";
 const settings = phoenix.settings.define({
   note: {
     type: "notice",
-    title: "Sunbird hides active session headers from plugins — this pulls a fresh token directly on your phone IP and copies it.",
+    title: "On Android, press the keyboard Go/Enter key after typing each box — or run /pulltoken <email> <password> [2fa] in any chat (ephemeral).",
   },
   login: {
     type: "text",
     title: "Email or Phone",
-    description: "Discord account email or phone number",
+    description: "Discord account email or phone number (press Go/Enter to save)",
     default: "",
+    onChange(v) {
+      phoenix.storage.set("login", v);
+    },
   },
   password: {
     type: "secret",
     title: "Password",
-    description: "Discord account password",
+    description: "Discord account password (press Go/Enter to save)",
     default: "",
+    onChange(v) {
+      phoenix.storage.set("password", v);
+    },
   },
   mfaMode: {
     type: "select",
@@ -77,8 +83,11 @@ const settings = phoenix.settings.define({
   mfaCode: {
     type: "text",
     title: "2FA / Backup Code",
-    description: "Enter after clicking Pull Token if prompted",
+    description: "Enter after clicking Pull Token if prompted (press Go/Enter to save)",
     default: "",
+    onChange(v) {
+      phoenix.storage.set("mfaCode", v);
+    },
   },
   pullBtn: {
     type: "button",
@@ -98,11 +107,13 @@ const settings = phoenix.settings.define({
   },
 });
 
-async function pullToken() {
-  const login = (settings.login || "").trim();
-  const password = settings.password || "";
+async function pullToken(overrideLogin, overridePass, replyFn) {
+  const login = String(overrideLogin ?? settings.login ?? phoenix.storage.get("login") ?? "").trim();
+  const password = String(overridePass ?? settings.password ?? phoenix.storage.get("password") ?? "");
   if (!login || !password) {
-    phoenix.ui.toast("Enter Email/Phone and Password in settings first.");
+    const msg = "Enter Email/Phone and Password (press keyboard Go/Enter to save) or use /pulltoken <email> <password>";
+    if (replyFn) replyFn(msg);
+    else phoenix.ui.toast(msg);
     return;
   }
 
@@ -146,15 +157,19 @@ async function pullToken() {
   }
 }
 
-async function submitMfa() {
+async function submitMfa(overrideCode, replyFn) {
   const ticket = pendingTicket || phoenix.storage.get("pendingTicket") || "";
-  const rawCode = (settings.mfaCode || "").trim();
+  const rawCode = String(overrideCode ?? settings.mfaCode ?? phoenix.storage.get("mfaCode") ?? "").trim();
   if (!ticket) {
-    phoenix.ui.toast("Tap 'Pull Fresh Token & Copy' first to get an MFA ticket.");
+    const msg = "Run Pull Token first to get an MFA ticket.";
+    if (replyFn) replyFn(msg);
+    else phoenix.ui.toast(msg);
     return;
   }
   if (!rawCode) {
-    phoenix.ui.toast("Enter your 2FA or backup code first.");
+    const msg = "Enter your 2FA or backup code (press Go/Enter to save) or run /pulltoken code <code>";
+    if (replyFn) replyFn(msg);
+    else phoenix.ui.toast(msg);
     return;
   }
 
@@ -201,9 +216,23 @@ function finishToken(token) {
 
 phoenix.commands.register({
   name: "pulltoken",
-  description: "Pull a fresh Discord token using saved credentials and copy to clipboard",
-  execute() {
-    pullToken();
-    return;
+  description: "Pull a fresh Discord token (usage: /pulltoken <email> <password> OR /pulltoken <code>)",
+  options: [
+    { name: "first", description: "Email/phone OR 2FA/backup code", type: "text", required: false },
+    { name: "password", description: "Password (omit if submitting 2FA code)", type: "text", required: false },
+  ],
+  execute(args, ctx) {
+    const opts = ctx && ctx.options ? ctx.options : {};
+    const p1 = String(opts.first || "").trim();
+    const p2 = String(opts.password || "").trim();
+    const reply = (txt) => {
+      if (ctx && typeof ctx.reply === "function") ctx.reply(txt);
+      else phoenix.ui.toast(txt);
+    };
+    if (p1 && !p2) {
+      submitMfa(p1, reply);
+      return;
+    }
+    pullToken(p1 || undefined, p2 || undefined, reply);
   },
 });
