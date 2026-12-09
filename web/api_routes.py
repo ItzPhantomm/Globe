@@ -2594,25 +2594,43 @@ def register_routes(
                 return resp.status_code, resp.json()
 
         try:
-            # Phase 2: MFA code submission (TOTP / Backup / SMS)
+            # Phase 2: MFA code submission (supports both /auth/mfa/finish and legacy /auth/mfa/{totp,backup,sms})
             if totp_code and ticket:
                 clean_code = totp_code.replace(" ", "").replace("-", "").strip()
-                mfa_payload = {"code": clean_code, "ticket": ticket, "login_source": None, "gift_code_sku_id": None}
-                endpoints = (
-                    ["https://discord.com/api/v9/auth/mfa/backup", "https://discord.com/api/v9/auth/mfa/totp"]
-                    if (mfa_mode == "backup" or (len(clean_code) == 8 and not clean_code.isdigit()))
-                    else ["https://discord.com/api/v9/auth/mfa/totp", "https://discord.com/api/v9/auth/mfa/sms"]
-                )
-                if len(clean_code) == 8 and "https://discord.com/api/v9/auth/mfa/backup" not in endpoints:
-                    endpoints.append("https://discord.com/api/v9/auth/mfa/backup")
+                raw_code = totp_code.strip()
+                attempts: list[tuple[str, dict[str, Any]]] = []
+
+                if mfa_mode == "backup" or (len(clean_code) == 8 and not clean_code.isdigit()):
+                    attempts.extend([
+                        ("https://discord.com/api/v9/auth/mfa/finish", {"ticket": ticket, "mfa_type": "backup", "data": clean_code}),
+                        ("https://discord.com/api/v9/auth/mfa/finish", {"ticket": ticket, "mfa_type": "backup", "data": raw_code}),
+                        ("https://discord.com/api/v9/auth/mfa/backup", {"code": clean_code, "ticket": ticket, "login_source": None}),
+                        ("https://discord.com/api/v9/auth/mfa/backup", {"code": raw_code, "ticket": ticket, "login_source": None}),
+                    ])
+                else:
+                    attempts.extend([
+                        ("https://discord.com/api/v9/auth/mfa/finish", {"ticket": ticket, "mfa_type": "totp", "data": clean_code}),
+                        ("https://discord.com/api/v9/auth/mfa/totp", {"code": clean_code, "ticket": ticket, "login_source": None}),
+                        ("https://discord.com/api/v9/auth/mfa/finish", {"ticket": ticket, "mfa_type": "sms", "data": clean_code}),
+                        ("https://discord.com/api/v9/auth/mfa/sms", {"code": clean_code, "ticket": ticket, "login_source": None}),
+                    ])
+                    if len(clean_code) == 8:
+                        attempts.extend([
+                            ("https://discord.com/api/v9/auth/mfa/finish", {"ticket": ticket, "mfa_type": "backup", "data": clean_code}),
+                            ("https://discord.com/api/v9/auth/mfa/backup", {"code": clean_code, "ticket": ticket, "login_source": None}),
+                        ])
 
                 last_err = "Invalid 2FA code."
                 async with _httpx.AsyncClient(headers=discord_headers, timeout=12.0) as client:
-                    for ep in endpoints:
-                        mfa_resp = await client.post(ep, json=mfa_payload)
-                        mfa_data = mfa_resp.json()
+                    for ep, body_p in attempts:
+                        mfa_resp = await client.post(ep, json=body_p)
+                        try:
+                            mfa_data = mfa_resp.json()
+                        except Exception:
+                            mfa_data = {}
                         if mfa_resp.status_code == 200 and "token" in mfa_data:
                             return _json({"ok": True, "token": mfa_data["token"]})
+                        log_info(f"[mfa] {ep} ({body_p.get('mfa_type', 'legacy')}) -> HTTP {mfa_resp.status_code}: {mfa_resp.text[:160]}")
                         if mfa_data.get("message"):
                             last_err = mfa_data["message"]
                 return _json({"error": f"2FA failed: {last_err}"}, status=401)
