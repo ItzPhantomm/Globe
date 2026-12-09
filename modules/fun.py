@@ -159,6 +159,213 @@ class Fun(commands.Cog):
         if settings.auto_delete_delay:
             await msg.delete(delay=settings.auto_delete_delay)
 
+    # ── g.image ───────────────────────────────────────────────────────────────
+
+    @commands.command(name="image", aliases=["img", "i"])
+    async def image_search(self, ctx: commands.Context, *, query: str) -> None:
+        """Search for an image by query (NotSoBot-style)."""
+        import re as _re
+        import httpx
+
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+
+        urls: list[str] = []
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        }
+        try:
+            async with httpx.AsyncClient(headers=hdrs, timeout=12.0, follow_redirects=True) as hc:
+                # 1. DuckDuckGo image search
+                r1 = await hc.get("https://duckduckgo.com/", params={"q": query})
+                m = _re.search(r'vqd=([\d-]+)', r1.text)
+                if m:
+                    r2 = await hc.get(
+                        "https://duckduckgo.com/i.js",
+                        params={"l": "us-en", "o": "json", "q": query, "vqd": m.group(1), "f": ",,,", "p": "1"},
+                        headers={**hdrs, "Referer": "https://duckduckgo.com/"},
+                    )
+                    if r2.status_code == 200:
+                        for item in (r2.json().get("results") or [])[:15]:
+                            u = item.get("image")
+                            if u:
+                                urls.append(u)
+                # 2. Bing fallback if DDG returned nothing
+                if not urls:
+                    rb = await hc.get(
+                        "https://www.bing.com/images/async",
+                        params={"q": query, "async": "content", "first": "1", "count": "15"},
+                    )
+                    for raw_u in _re.findall(r'murl&quot;:&quot;(https?://[^&]+)&quot;', rb.text):
+                        urls.append(raw_u)
+        except Exception as exc:
+            await ctx.send(f"❌ Image search failed: `{exc}`")
+            return
+
+        if not urls:
+            await ctx.send(f"❌ No images found for `{query}`.")
+            return
+
+        # Try downloading the first reachable image so Discord always renders it cleanly
+        async with httpx.AsyncClient(headers=hdrs, timeout=10.0, follow_redirects=True) as hc:
+            for idx, u in enumerate(urls[:6], 1):
+                try:
+                    ir = await hc.get(u)
+                    ctype = ir.headers.get("content-type", "")
+                    if ir.status_code == 200 and len(ir.content) < 8 * 1024 * 1024 and ("image" in ctype or u.lower().split("?")[0].endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))):
+                        import io
+                        ext = "gif" if "gif" in ctype else ("png" if "png" in ctype else "jpg")
+                        await ctx.send(
+                            content=f"🖼️ **{query}** *(Result {idx}/{len(urls)})*",
+                            file=discord.File(io.BytesIO(ir.content), filename=f"image.{ext}"),
+                        )
+                        return
+                except Exception:
+                    continue
+
+        await ctx.send(f"🖼️ **{query}**\n{urls[0]}")
+
+    # ── g.caption ─────────────────────────────────────────────────────────────
+
+    @commands.command(name="caption", aliases=["cap", "meme"])
+    async def caption_image(self, ctx: commands.Context, *, text: str) -> None:
+        """Add a classic white top caption banner to the replied/recent image (supports GIFs)."""
+        import io
+        import re as _re
+        import textwrap
+        import httpx
+        from PIL import Image, ImageDraw, ImageFont, ImageSequence
+
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+
+        def _extract_img_url(msg: discord.Message) -> str | None:
+            for a in getattr(msg, "attachments", []) or []:
+                ct = str(getattr(a, "content_type", "") or "")
+                u = str(a.url)
+                if ct.startswith("image/") or u.lower().split("?")[0].endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                    return u
+            for e in getattr(msg, "embeds", []) or []:
+                if getattr(e, "image", None) and getattr(e.image, "url", None):
+                    return str(e.image.url)
+                if getattr(e, "thumbnail", None) and getattr(e.thumbnail, "url", None):
+                    return str(e.thumbnail.url)
+            m_url = _re.search(r"https?://\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?", msg.content or "", _re.IGNORECASE)
+            return m_url.group(0) if m_url else None
+
+        target_url = _extract_img_url(ctx.message)
+        if not target_url and ctx.message.reference and ctx.message.reference.message_id:
+            try:
+                ref_msg = ctx.message.reference.resolved
+                if not isinstance(ref_msg, discord.Message):
+                    ref_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+                target_url = _extract_img_url(ref_msg)
+            except Exception:
+                pass
+        if not target_url:
+            try:
+                async for hist_msg in ctx.channel.history(limit=15):
+                    u = _extract_img_url(hist_msg)
+                    if u:
+                        target_url = u
+                        break
+            except Exception:
+                pass
+
+        if not target_url:
+            await ctx.send("❌ No recent image found to caption. Reply to or send an image first.")
+            return
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as hc:
+                resp = await hc.get(target_url)
+                if resp.status_code != 200:
+                    await ctx.send(f"❌ Could not download image (HTTP {resp.status_code}).")
+                    return
+                raw_bytes = resp.content
+        except Exception as exc:
+            await ctx.send(f"❌ Image download failed: `{exc}`")
+            return
+
+        def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+            for path in (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/system/fonts/Roboto-Bold.ttf",
+            ):
+                try:
+                    return ImageFont.truetype(path, size)
+                except Exception:
+                    continue
+            return ImageFont.load_default()
+
+        def _render_caption(img_bytes: bytes, cap_text: str) -> tuple[bytes, str]:
+            im = Image.open(io.BytesIO(img_bytes))
+            w, h = im.size
+            # Scale up very small images so caption text stays crisp
+            scale = 1.0
+            if w < 360:
+                scale = 360.0 / w
+                w = 360
+                h = max(1, int(h * scale))
+
+            font_size = max(20, int(w / 11))
+            font = _load_font(font_size)
+            max_chars = max(12, int(w / (font_size * 0.56)))
+            lines = textwrap.wrap(cap_text, width=max_chars) or [cap_text]
+            if len(lines) > 4:
+                font_size = max(16, int(font_size * 0.78))
+                font = _load_font(font_size)
+                max_chars = max(14, int(w / (font_size * 0.56)))
+                lines = textwrap.wrap(cap_text, width=max_chars) or [cap_text]
+
+            line_h = int(font_size * 1.28)
+            pad_y = max(16, int(font_size * 0.65))
+            banner_h = pad_y * 2 + line_h * len(lines)
+
+            def _apply_banner(frame: Image.Image) -> Image.Image:
+                fr = frame.convert("RGBA")
+                if scale != 1.0:
+                    fr = fr.resize((w, h), Image.Resampling.LANCZOS)
+                canvas = Image.new("RGBA", (w, h + banner_h), (255, 255, 255, 255))
+                canvas.paste(fr, (0, banner_h), fr)
+                draw = ImageDraw.Draw(canvas)
+                y = pad_y
+                for ln in lines:
+                    bbox = draw.textbbox((0, 0), ln, font=font)
+                    tw = bbox[2] - bbox[0]
+                    tx = max(8, (w - tw) // 2)
+                    draw.text((tx, y), ln, fill=(0, 0, 0, 255), font=font)
+                    y += line_h
+                return canvas
+
+            is_gif = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
+            out_buf = io.BytesIO()
+            if is_gif:
+                frames = [_apply_banner(f).convert("P", palette=Image.Palette.ADAPTIVE) for f in ImageSequence.Iterator(im)]
+                dur = im.info.get("duration", 80)
+                frames[0].save(
+                    out_buf, format="GIF", save_all=True, append_images=frames[1:],
+                    duration=dur, loop=im.info.get("loop", 0),
+                )
+                out_buf.seek(0)
+                return out_buf.getvalue(), "caption.gif"
+            else:
+                res_img = _apply_banner(im).convert("RGB")
+                res_img.save(out_buf, format="PNG")
+                out_buf.seek(0)
+                return out_buf.getvalue(), "caption.png"
+
+        try:
+            out_bytes, fname = await asyncio.to_thread(_render_caption, raw_bytes, text)
+            await ctx.send(file=discord.File(io.BytesIO(out_bytes), filename=fname))
+        except Exception as exc:
+            await ctx.send(f"❌ Caption render failed: `{exc}`")
+
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Fun(bot))
