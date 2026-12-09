@@ -2409,6 +2409,8 @@ def register_routes(
             captured.append(f"Error: {exc}")
         return _json({"ok": True, "command": raw, "output": captured or [f"Executed '{raw}'"]})
 
+    _mfa_cookies: dict[str, dict[str, str]] = {}
+
     async def token_from_creds(request: web.Request) -> web.Response:
         """Pre-auth endpoint — extracts a Discord user token from email/password credentials.
         No session auth required (called before Globe login).
@@ -2588,10 +2590,10 @@ def register_routes(
                 log_info(f"[captcha] solver exception: {exc}")
                 return None
 
-        async def _discord_login(payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict]:
+        async def _discord_login(payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict, dict[str, str]]:
             async with _httpx.AsyncClient(headers=headers, timeout=12.0) as client:
                 resp = await client.post("https://discord.com/api/v9/auth/login", json=payload)
-                return resp.status_code, resp.json()
+                return resp.status_code, resp.json(), dict(resp.cookies)
 
         try:
             # Phase 2: MFA code submission (/auth/mfa/totp, /auth/mfa/backup, /auth/mfa/sms)
@@ -2599,23 +2601,28 @@ def register_routes(
                 clean_code = totp_code.replace(" ", "").replace("-", "").strip()
                 if mfa_mode == "backup" or (len(clean_code) == 8 and not clean_code.isdigit()):
                     ep = "https://discord.com/api/v9/auth/mfa/backup"
+                    code_val = clean_code.lower()
                 elif mfa_mode == "sms":
                     ep = "https://discord.com/api/v9/auth/mfa/sms"
+                    code_val = clean_code
                 else:
                     ep = "https://discord.com/api/v9/auth/mfa/totp"
+                    code_val = clean_code
 
-                async with _httpx.AsyncClient(headers=discord_headers, timeout=12.0) as client:
+                saved_cookies = _mfa_cookies.get(ticket, {})
+                async with _httpx.AsyncClient(headers=discord_headers, cookies=saved_cookies, timeout=12.0) as client:
                     mfa_resp = await client.post(
                         ep,
-                        json={"code": clean_code, "ticket": ticket, "login_source": None, "gift_code_sku_id": None},
+                        json={"code": code_val, "ticket": ticket, "login_source": None},
                     )
                     try:
                         mfa_data = mfa_resp.json()
                     except Exception:
                         mfa_data = {}
                     if mfa_resp.status_code == 200 and "token" in mfa_data:
+                        _mfa_cookies.pop(ticket, None)
                         return _json({"ok": True, "token": mfa_data["token"]})
-                    log_info(f"[mfa] {ep} -> HTTP {mfa_resp.status_code}: {mfa_resp.text[:160]}")
+                    log_info(f"[mfa] {ep} (cookies={len(saved_cookies)}) -> HTTP {mfa_resp.status_code}: {mfa_resp.text[:160]}")
                     err = mfa_data.get("message", "Invalid two-factor code.")
                     return _json({"error": f"2FA failed: {err} (HTTP {mfa_resp.status_code})"}, status=401)
 
@@ -2625,7 +2632,7 @@ def register_routes(
                 "undelete": False, "login_source": None, "gift_code_sku_id": None,
             }
 
-            status, resp_data = await _discord_login(base_payload, discord_headers)
+            status, resp_data, resp_cookies = await _discord_login(base_payload, discord_headers)
 
             # Direct token — no captcha
             if status == 200 and "token" in resp_data:
@@ -2633,11 +2640,16 @@ def register_routes(
 
             # MFA required — no captcha
             if status == 200 and resp_data.get("mfa") is True:
+                tkt = resp_data.get("ticket", "")
+                if tkt:
+                    _mfa_cookies[tkt] = resp_cookies
+                log_info(f"[mfa] challenge totp={resp_data.get('totp')} sms={resp_data.get('sms')} backup={resp_data.get('backup')} webauthn={bool(resp_data.get('webauthn'))}")
                 return _json({
                     "ok": True, "mfa": True,
-                    "ticket": resp_data.get("ticket", ""),
+                    "ticket": tkt,
                     "totp": resp_data.get("totp", False),
                     "sms": resp_data.get("sms", False),
+                    "backup": resp_data.get("backup", False),
                 })
 
             # Captcha required — solve and retry
@@ -2667,16 +2679,20 @@ def register_routes(
                 if rqtoken:
                     retry_payload["captcha_rqtoken"] = rqtoken
 
-                status, resp_data = await _discord_login(retry_payload, discord_headers)
+                status, resp_data, resp_cookies = await _discord_login(retry_payload, discord_headers)
 
                 if status == 200 and "token" in resp_data:
                     return _json({"ok": True, "token": resp_data["token"]})
                 if status == 200 and resp_data.get("mfa") is True:
+                    tkt = resp_data.get("ticket", "")
+                    if tkt:
+                        _mfa_cookies[tkt] = resp_cookies
                     return _json({
                         "ok": True, "mfa": True,
-                        "ticket": resp_data.get("ticket", ""),
+                        "ticket": tkt,
                         "totp": resp_data.get("totp", False),
                         "sms": resp_data.get("sms", False),
+                        "backup": resp_data.get("backup", False),
                     })
                 return _json({"error": f"Captcha solved but login still failed: {resp_data.get('message', 'unknown')}"}, status=401)
 
